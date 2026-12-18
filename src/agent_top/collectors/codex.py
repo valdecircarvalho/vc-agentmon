@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
-import psutil
-
 from agent_top.collectors.proc_utils import (
-    ProcessTreeTracker,
     get_git_branch,
     open_sqlite_ro,
+    read_direct_children,
+    read_proc_cmdline,
     read_proc_cwd,
     read_proc_env_var,
+    read_proc_meta,
     read_proc_tty,
 )
 from agent_top.models import AgentSession
@@ -25,10 +26,34 @@ _ROLLOUT_CACHE: dict[Path, dict] = {}
 # Latest rate_limits per Codex account: {account: {"5h_rem": int, "5h_reset": int, "7d_rem": int, "7d_reset": int}}
 CODEX_RATE_LIMITS: dict[str, dict] = {}
 _QUOTA_SCAN_CACHE: dict[Path, float] = {}
+_QUOTA_LAST_SCAN_TS: float = 0.0
+
+
+def _newest_rollout_fast(sess_dir: Path) -> Path | None:
+    """Walk only the newest YYYY/MM/DD directory instead of full rglob."""
+    try:
+        years = sorted((d for d in sess_dir.iterdir() if d.is_dir()), reverse=True)
+        for y in years[:2]:
+            months = sorted((d for d in y.iterdir() if d.is_dir()), reverse=True)
+            for m in months[:2]:
+                days = sorted((d for d in m.iterdir() if d.is_dir()), reverse=True)
+                for day in days[:2]:
+                    files = sorted(day.glob("rollout-*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+                    if files:
+                        return files[0]
+    except OSError:
+        pass
+    return None
 
 
 def refresh_all_codex_quotas() -> dict[str, dict]:
-    """Scan all ~/.codex* homes' latest rollout file for rate_limits."""
+    """Scan all ~/.codex* homes' latest rollout file for rate_limits (30s TTL cache)."""
+    global _QUOTA_LAST_SCAN_TS
+    now = time.time()
+    if (now - _QUOTA_LAST_SCAN_TS) < 30.0 and CODEX_RATE_LIMITS:
+        return CODEX_RATE_LIMITS
+    _QUOTA_LAST_SCAN_TS = now
+
     for home_dir in sorted(Path.home().glob(".codex*")):
         if not home_dir.is_dir():
             continue
@@ -36,13 +61,9 @@ def refresh_all_codex_quotas() -> dict[str, dict]:
         if not sess_dir.is_dir():
             continue
         account = _account_name(home_dir)
-        try:
-            rollouts = sorted(sess_dir.rglob("rollout-*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
-        except OSError:
+        newest = _newest_rollout_fast(sess_dir)
+        if not newest:
             continue
-        if not rollouts:
-            continue
-        newest = rollouts[0]
         try:
             mtime = newest.stat().st_mtime
         except OSError:
@@ -149,6 +170,7 @@ def _parse_rollout_incremental(rollout_path_str: str, account: str) -> dict:
                     elif ptype == "reasoning":
                         state["action"] = "thinking"
             state["offset"] = fh.tell()
+            state["mtime"] = rpath.stat().st_mtime
     except OSError:
         pass
     return state
@@ -165,21 +187,20 @@ def _update_rate_limits(account: str, rl: dict) -> None:
                 entry[f"{label}_reset"] = int(win["resets_at"])
 
 
-def collect_codex(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> list[AgentSession]:
+def collect_codex(pids: list[int]) -> list[AgentSession]:
     threads_by_home: dict[Path, list[dict]] = {}
     used_thread_ids: set[str] = set()
     sessions: list[AgentSession] = []
+    now = time.time()
 
-    ordered_procs = sorted(procs, key=lambda p: (read_proc_tty(p) == "?", p.pid))
+    ordered_pids = sorted(pids, key=lambda pid: (read_proc_tty(pid) == "?", pid))
 
-    for proc in ordered_procs:
-        try:
-            pid = proc.pid
-            ppid = proc.ppid()
-            argv = proc.cmdline()
-            create_ms = int(proc.create_time() * 1000)
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
+    for pid in ordered_pids:
+        ppid, create_sec, uptime = read_proc_meta(pid)
+        if uptime == 0.0 and ppid == 0:
             continue
+        argv = read_proc_cmdline(pid)
+        create_ms = int(create_sec * 1000)
 
         env_home = read_proc_env_var(pid, "CODEX_HOME")
         codex_home = Path(env_home).expanduser() if env_home else DEFAULT_CODEX_HOME
@@ -189,12 +210,11 @@ def collect_codex(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> l
             threads_by_home[codex_home] = _load_recent_threads(codex_home)
         threads = threads_by_home[codex_home]
 
-        tty = read_proc_tty(proc)
+        tty = read_proc_tty(pid)
         cmd_str = " ".join(argv)
         is_daemon = tty == "?" or "app-server" in cmd_str or "code-mode-host" in cmd_str
-        cwd = read_proc_cwd(proc)
-
-        cpu_pct, mem_mb, uptime, children = tracker.measure_tree(pid)
+        cwd = read_proc_cwd(pid)
+        children = read_direct_children(pid)
 
         matched: dict | None = None
         if not is_daemon and threads:
@@ -213,6 +233,7 @@ def collect_codex(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> l
         rstats: dict = {}
         if matched and matched.get("rollout_path"):
             rstats = _parse_rollout_incremental(str(matched["rollout_path"]), account)
+        recently_active = (now - float(rstats.get("mtime") or 0)) < 10.0
 
         if is_daemon:
             if "pid-update-loop" in cmd_str:
@@ -231,7 +252,7 @@ def collect_codex(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> l
                 else ""
             ) or f"codex-{pid}"
             last_act = str(rstats.get("action") or "")
-            if cpu_pct >= 2.0 or children:
+            if children or recently_active:
                 status = "BUSY"
             elif last_act == "reply" or last_act.startswith("tool:"):
                 status = "WAIT"
@@ -257,8 +278,8 @@ def collect_codex(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> l
                 effort=str(matched.get("reasoning_effort") or "") if matched else "",
                 cwd=cwd,
                 git_branch=str((matched.get("git_branch") if matched else "") or get_git_branch(cwd)),
-                cpu_pct=cpu_pct,
-                mem_mb=mem_mb,
+                cpu_pct=0.0,
+                mem_mb=0.0,
                 uptime_sec=uptime,
                 tokens_in=t_in,
                 tokens_out=t_out,
@@ -274,7 +295,6 @@ def collect_codex(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> l
                 started_at_ms=create_ms,
                 updated_at_ms=int(matched.get("updated_at_ms") or 0) if matched else 0,
                 children=children,
-                cpu_history=tracker.get_history(pid),
             )
         )
     return sessions

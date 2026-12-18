@@ -20,10 +20,10 @@ from agent_top.web import run_web_server
 def _print_list(sessions: list) -> None:
     console = Console()
     table = Table(title="vcagentmon (live snapshot)", show_lines=False)
-    for col in ("TOOL", "PID", "TTY", "STATE", "ACTION", "NAME / TASK", "MODEL", "CWD", "CPU%", "MEM", "IN", "OUT", "CTX%", "UPTIME"):
+    for col in ("TOOL", "PID", "TTY", "STATE", "ACTION", "NAME / TASK", "MODEL", "CWD", "IN", "OUT", "CTX%", "UPTIME"):
         table.add_column(col)
 
-    for s in sorted(sessions, key=lambda x: (x.cpu_pct, x.mem_mb), reverse=True):
+    for s in sorted(sessions, key=lambda x: (x.tokens_total, x.uptime_sec), reverse=True):
         in_disp = f"{s.step_count}st" if (s.tool == "agy" and s.step_count) else _fmt_num(s.tokens_in)
         out_disp = "-" if s.tool == "agy" else _fmt_num(s.tokens_out)
         ctx_disp = f"{s.context_pct:.0f}%" if s.context_pct else "-"
@@ -33,11 +33,9 @@ def _print_list(sessions: list) -> None:
             s.tty,
             s.status,
             (s.last_action or "-")[:14],
-            s.name[:28],
-            (s.model or "-")[:16],
+            s.name[:30],
+            (s.model or "-")[:18],
             _short_cwd(s.cwd),
-            f"{s.cpu_pct:.1f}%",
-            f"{s.mem_mb:.0f}M",
             in_disp,
             out_disp,
             ctx_disp,
@@ -88,12 +86,12 @@ def main() -> None:
     parser.add_argument("--serve", action="store_true", help="Run background SQLite collector + web dashboard together")
     parser.add_argument("--host", default="0.0.0.0", help="Web server bind host (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=8765, help="Web server port (default: 8765)")
-    parser.add_argument("-i", "--interval", type=float, default=1.5, help="Refresh interval in seconds (default: 1.5)")
+    parser.add_argument("-i", "--interval", type=float, default=2.5, help="Refresh interval in seconds (default: 2.5)")
     parser.add_argument("--db", type=Path, default=None, help="Custom SQLite history DB path")
     args = parser.parse_args()
 
     if args.serve or args.web:
-        collect_int = max(2.0, args.interval if args.interval != 1.5 else 5.0) if args.serve else None
+        collect_int = max(2.0, args.interval if args.interval != 2.5 else 10.0) if args.serve else None
         run_web_server(host=args.host, port=args.port, db_path=args.db, collect_interval=collect_int)
         return
 
@@ -103,8 +101,6 @@ def main() -> None:
 
     if args.list or args.json:
         collector = AgentCollector()
-        collector.collect()
-        time.sleep(0.35)
         sessions = collector.collect()
         store = HistoryStore(args.db) if args.db else HistoryStore()
         try:

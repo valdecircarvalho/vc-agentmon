@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from pathlib import Path
 
-import psutil
-
 from agent_top.collectors.proc_utils import (
-    ProcessTreeTracker,
     get_git_branch,
+    read_direct_children,
+    read_proc_cmdline,
     read_proc_cwd,
+    read_proc_meta,
     read_proc_tty,
 )
 from agent_top.models import AgentSession
@@ -147,6 +148,7 @@ def _read_jsonl_incremental(cwd: str, session_id: str) -> dict:
                         if (u_in + u_cr + u_cc) > 0:
                             state["ctx"] = u_in + u_cr + u_cc
             state["offset"] = fh.tell()
+            state["mtime"] = jsonl_path.stat().st_mtime
     except OSError:
         pass
     return state
@@ -174,15 +176,14 @@ def _parse_cmdline_flags(argv: list[str]) -> tuple[str, str, str]:
     return model, effort, name
 
 
-def collect_claude(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> list[AgentSession]:
+def collect_claude(pids: list[int]) -> list[AgentSession]:
     sessions: list[AgentSession] = []
-    for proc in procs:
-        try:
-            pid = proc.pid
-            ppid = proc.ppid()
-            argv = proc.cmdline()
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
+    now = time.time()
+    for pid in pids:
+        ppid, _, uptime = read_proc_meta(pid)
+        if uptime == 0.0 and ppid == 0:
             continue
+        argv = read_proc_cmdline(pid)
 
         meta: dict = {}
         meta_file = SESSIONS_DIR / f"{pid}.json"
@@ -194,12 +195,13 @@ def collect_claude(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> 
 
         flag_model, flag_effort, flag_name = _parse_cmdline_flags(argv)
         session_id = str(meta.get("sessionId", ""))
-        cwd = str(meta.get("cwd") or read_proc_cwd(proc))
+        cwd = str(meta.get("cwd") or read_proc_cwd(pid))
         name = str(meta.get("name") or flag_name or "")
         raw_status = str(meta.get("status") or "").upper()
 
-        cpu_pct, mem_mb, uptime, children = tracker.measure_tree(pid)
+        children = read_direct_children(pid)
         jstats = _read_jsonl_incremental(cwd, session_id)
+        recently_active = (now - float(jstats.get("mtime") or 0)) < 10.0
 
         if not name:
             name = jstats.get("prompt") or Path(cwd).name or f"claude-{pid}"
@@ -208,8 +210,8 @@ def collect_claude(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> 
         if raw_status in ("BUSY", "RUNNING", "THINKING", "TOOL"):
             status = "BUSY"
         elif raw_status == "SHELL":
-            status = "BUSY" if (children or cpu_pct >= 2.0) else "SHELL"
-        elif cpu_pct >= 2.0 or children:
+            status = "BUSY" if (children or recently_active) else "SHELL"
+        elif children or recently_active:
             status = "BUSY"
         elif last_act == "reply" or last_act.startswith("tool:"):
             status = "WAIT"
@@ -229,29 +231,28 @@ def collect_claude(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> 
                 tool="claude",
                 pid=pid,
                 ppid=ppid,
-                tty=read_proc_tty(proc),
+                tty=read_proc_tty(pid),
                 status=status,
                 name=name,
                 model=model_name,
                 effort=flag_effort,
                 cwd=cwd,
                 git_branch=get_git_branch(cwd),
-                cpu_pct=cpu_pct,
-                mem_mb=mem_mb,
+                cpu_pct=0.0,
+                mem_mb=0.0,
                 uptime_sec=uptime,
                 tokens_in=tokens_in,
                 tokens_out=tokens_out,
                 tokens_cache=tokens_cache,
                 tokens_total=tokens_in + tokens_out + tokens_cache,
                 context_pct=ctx_pct,
-                last_action=str(jstats.get("action", "")),
+                last_action=last_act,
                 session_id=session_id,
                 prompt_preview=str(jstats.get("prompt", "")),
                 cmdline=" ".join(argv)[:240],
                 started_at_ms=int(meta.get("startedAt", 0) or 0),
                 updated_at_ms=int(meta.get("updatedAt", 0) or 0),
                 children=children,
-                cpu_history=tracker.get_history(pid),
             )
         )
     return sessions

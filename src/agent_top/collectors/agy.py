@@ -5,13 +5,13 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-import psutil
-
 from agent_top.collectors.proc_utils import (
-    ProcessTreeTracker,
     get_git_branch,
     open_sqlite_ro,
+    read_direct_children,
+    read_proc_cmdline,
     read_proc_cwd,
+    read_proc_meta,
     read_proc_tty,
 )
 from agent_top.models import AgentSession
@@ -60,31 +60,26 @@ def _load_summaries(conv_ids: list[str]) -> dict[str, dict]:
         conn.close()
 
 
-def collect_agy(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> list[AgentSession]:
-    pid_to_conv: dict[int, str] = {}
-    for proc in procs:
-        pid_to_conv[proc.pid] = _find_presence_conv_id(proc.pid)
-
+def collect_agy(pids: list[int]) -> list[AgentSession]:
+    pid_to_conv: dict[int, str] = {pid: _find_presence_conv_id(pid) for pid in pids}
     summaries = _load_summaries([cid for cid in pid_to_conv.values() if cid])
     sessions: list[AgentSession] = []
 
-    for proc in procs:
-        try:
-            pid = proc.pid
-            ppid = proc.ppid()
-            argv = proc.cmdline()
-            create_ms = int(proc.create_time() * 1000)
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
+    for pid in pids:
+        ppid, create_sec, uptime = read_proc_meta(pid)
+        if uptime == 0.0 and ppid == 0:
             continue
+        argv = read_proc_cmdline(pid)
+        create_ms = int(create_sec * 1000)
 
         conv_id = pid_to_conv.get(pid, "")
         meta = summaries.get(conv_id, {})
-        cwd = read_proc_cwd(proc)
-        cpu_pct, mem_mb, uptime, children = tracker.measure_tree(pid)
+        cwd = read_proc_cwd(pid)
+        children = read_direct_children(pid)
 
         not_idle = bool(meta.get("not_fully_idle"))
         raw_status = str(meta.get("status") or "").upper()
-        if not_idle or "RUNNING" in raw_status or cpu_pct >= 2.0 or children:
+        if not_idle or "RUNNING" in raw_status or children:
             status = "BUSY"
         else:
             status = "IDLE"
@@ -97,15 +92,15 @@ def collect_agy(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> lis
                 tool="agy",
                 pid=pid,
                 ppid=ppid,
-                tty=read_proc_tty(proc),
+                tty=read_proc_tty(pid),
                 status=status,
                 name=title.splitlines()[0][:80],
                 model="",
                 effort="",
                 cwd=cwd,
                 git_branch=get_git_branch(cwd),
-                cpu_pct=cpu_pct,
-                mem_mb=mem_mb,
+                cpu_pct=0.0,
+                mem_mb=0.0,
                 uptime_sec=uptime,
                 step_count=int(meta.get("step_count") or 0),
                 session_id=conv_id,
@@ -114,7 +109,6 @@ def collect_agy(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> lis
                 cmdline=" ".join(argv)[:240],
                 started_at_ms=create_ms,
                 children=children,
-                cpu_history=tracker.get_history(pid),
             )
         )
     return sessions

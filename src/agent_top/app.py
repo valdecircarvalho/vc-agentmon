@@ -41,7 +41,7 @@ STATE_COLORS = {
     "EXITED": "red",
 }
 
-SORT_MODES = ["cpu", "mem", "uptime", "tool", "tokens"]
+SORT_MODES = ["state", "tokens", "ctx", "uptime", "tool"]
 
 
 def _fmt_uptime(sec: float) -> str:
@@ -288,7 +288,7 @@ class AgentTopApp(App[None]):
         Binding("escape", "clear_search", "Clear", show=False),
     ]
 
-    def __init__(self, interval: float = 1.5, db_path: Path | None = None) -> None:
+    def __init__(self, interval: float = 2.5, db_path: Path | None = None) -> None:
         super().__init__()
         self.interval = interval
         self.collector = AgentCollector()
@@ -320,10 +320,8 @@ class AgentTopApp(App[None]):
     def on_mount(self) -> None:
         table = self.query_one("#main-table", DataTable)
         table.add_columns(
-            "TOOL", "PID", "TTY", "STATE", "ACTION", "NAME / TASK", "MODEL", "CWD / BRANCH", "CPU%", "MEM", "IN", "OUT", "CTX%", "UPTIME", "LOAD"
+            "TOOL", "PID", "TTY", "STATE", "ACTION", "NAME / TASK", "MODEL", "CWD / BRANCH", "IN", "OUT", "CTX%", "UPTIME"
         )
-        # Prime psutil cpu_percent counters before first displayed tick
-        self.collector.collect()
         self.refresh_data()
         self.set_interval(self.interval, self._on_timer)
 
@@ -363,16 +361,17 @@ class AgentTopApp(App[None]):
             ]
 
         mode = SORT_MODES[self.sort_idx]
-        if mode == "cpu":
-            items.sort(key=lambda s: (s.cpu_pct, s.mem_mb), reverse=True)
-        elif mode == "mem":
-            items.sort(key=lambda s: (s.mem_mb, s.cpu_pct), reverse=True)
+        state_rank = {"WAIT": 0, "BUSY": 1, "SHELL": 2, "IDLE": 3, "DAEMON": 4}
+        if mode == "state":
+            items.sort(key=lambda s: (state_rank.get(s.status, 9), -s.tokens_total))
+        elif mode == "ctx":
+            items.sort(key=lambda s: (s.context_pct, s.tokens_total), reverse=True)
         elif mode == "uptime":
             items.sort(key=lambda s: s.uptime_sec, reverse=True)
         elif mode == "tokens":
             items.sort(key=lambda s: (s.tokens_total, s.step_count), reverse=True)
         elif mode == "tool":
-            items.sort(key=lambda s: (s.tool, -s.cpu_pct))
+            items.sort(key=lambda s: (s.tool, state_rank.get(s.status, 9)))
         return items
 
     def _render_all(self) -> None:
@@ -390,23 +389,22 @@ class AgentTopApp(App[None]):
     def _render_summary(self) -> None:
         counts = {"claude": 0, "codex": 0, "agy": 0, "opencode": 0}
         busy = 0
-        total_cpu = 0.0
-        total_mem = 0.0
+        hi_ctx = 0
         total_tokens = 0
         for s in self.sessions:
             counts[s.tool] = counts.get(s.tool, 0) + 1
             if s.status == "BUSY":
                 busy += 1
-            total_cpu += s.cpu_pct
-            total_mem += s.mem_mb
+            if s.context_pct >= 75:
+                hi_ctx += 1
             total_tokens += s.tokens_total
 
-        load1, load5, _ = os.getloadavg()
         mode_lbl = "[bold magenta]HISTORY[/]" if self.show_history else ("[bold yellow]PAUSED[/]" if self.paused else "[bold green]LIVE[/]")
         notice = f"  [bold yellow]{self._status_notice}[/]" if self._status_notice else ""
 
         wait_cnt = sum(1 for s in self.sessions if s.status == "WAIT")
         wait_seg = f"  [bold #f59e0b]WAIT:{wait_cnt}[/]" if wait_cnt else ""
+        ctx_seg = f"  | [bold red]CTX>=75%:{hi_ctx}[/]" if hi_ctx else ""
         line1 = (
             f"{mode_lbl}  "
             f"[{TOOL_COLORS['claude']}]Claude:{counts['claude']}[/]  "
@@ -414,10 +412,9 @@ class AgentTopApp(App[None]):
             f"[{TOOL_COLORS['agy']}]Agy:{counts['agy']}[/]  "
             f"[{TOOL_COLORS['opencode']}]OpenCode:{counts['opencode']}[/]"
             f"{wait_seg}  "
-            f"| [bold]Busy:[/] {busy}/{len(self.sessions)}  "
-            f"| [bold]CPU:[/] {total_cpu:.1f}%  "
-            f"| [bold]RAM:[/] {total_mem / 1024:.2f} GB  "
-            f"| [bold]Load:[/] {load1:.2f} {load5:.2f}"
+            f"| [bold]Busy:[/] {busy}/{len(self.sessions)}"
+            f"{ctx_seg}  "
+            f"| [bold]Tokens:[/] {_fmt_num(total_tokens)}"
         )
         wait_filter_lbl = " [bold #f59e0b](WAIT ONLY)[/]" if self.only_wait else ""
         line2 = (
@@ -440,7 +437,6 @@ class AgentTopApp(App[None]):
             cwd_disp = _short_cwd(s.cwd)
             if s.git_branch:
                 cwd_disp = f"{cwd_disp} ({s.git_branch[:14]})"
-            cpu_style = "bold red" if s.cpu_pct >= 50 else ("bold yellow" if s.cpu_pct >= 10 else "white")
             in_disp = f"{s.step_count}st" if (s.tool == "agy" and s.step_count) else _fmt_num(s.tokens_in)
             out_disp = "-" if s.tool == "agy" else _fmt_num(s.tokens_out)
 
@@ -450,16 +446,13 @@ class AgentTopApp(App[None]):
                 s.tty,
                 Text(s.status, style=STATE_COLORS.get(s.status, "white")),
                 (s.last_action or "-")[:14],
-                s.name[:28],
-                (s.model or "-")[:16],
-                cwd_disp[:38],
-                Text(f"{s.cpu_pct:5.1f}%", style=cpu_style),
-                f"{s.mem_mb:6.0f}M",
+                s.name[:30],
+                (s.model or "-")[:18],
+                cwd_disp[:42],
                 in_disp,
                 out_disp,
                 _fmt_ctx(s.context_pct),
                 _fmt_uptime(s.uptime_sec),
-                _fmt_spark(s.cpu_history),
                 key=s.session_key,
             )
 
@@ -481,16 +474,13 @@ class AgentTopApp(App[None]):
                 str(r["tty"]),
                 Text("EXITED", style="red"),
                 str(r["last_action"] or "-")[:14],
-                str(r["name"])[:28],
-                (str(r["model"]) or "-")[:16],
-                _short_cwd(str(r["cwd"]))[:38],
-                f"{r['peak_cpu_pct']:5.1f}%",
-                f"{r['peak_mem_mb']:6.0f}M",
+                str(r["name"])[:30],
+                (str(r["model"]) or "-")[:18],
+                _short_cwd(str(r["cwd"]))[:42],
                 _fmt_num(int(r["tokens_in"] or 0)),
                 _fmt_num(int(r["tokens_out"] or 0)),
                 _fmt_ctx(float(r["context_pct"] or 0.0)),
                 _fmt_uptime(dur),
-                "hist",
                 key=str(r["session_key"]),
             )
 
@@ -527,9 +517,9 @@ class AgentTopApp(App[None]):
 
         children_txt = "none"
         if s.children:
-            top_c = ", ".join(f"{c.name}({c.pid}: {c.cpu_pct:.1f}%/{c.mem_mb:.0f}M)" for c in s.children[:5])
-            if len(s.children) > 5:
-                top_c += f" +{len(s.children) - 5} more"
+            top_c = ", ".join(f"{c.name}({c.pid})" for c in s.children[:6])
+            if len(s.children) > 6:
+                top_c += f" +{len(s.children) - 6} more"
             children_txt = top_c
 
         prompt = s.prompt_preview or "-"

@@ -6,13 +6,13 @@ import os
 import time
 from pathlib import Path
 
-import psutil
-
 from agent_top.collectors.proc_utils import (
-    ProcessTreeTracker,
     get_git_branch,
     open_sqlite_ro,
+    read_direct_children,
+    read_proc_cmdline,
     read_proc_cwd,
+    read_proc_meta,
     read_proc_tty,
 )
 from agent_top.models import AgentSession
@@ -66,25 +66,23 @@ def _load_active_sessions() -> list[dict]:
         conn.close()
 
 
-def collect_opencode(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> list[AgentSession]:
+def collect_opencode(pids: list[int]) -> list[AgentSession]:
     sessions: list[AgentSession] = []
     db_sessions = _load_active_sessions()
     now_ms = int(time.time() * 1000)
 
-    for proc in procs:
-        try:
-            pid = proc.pid
-            ppid = proc.ppid()
-            argv = proc.cmdline()
-            create_ms = int(proc.create_time() * 1000)
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
+    for pid in pids:
+        ppid, create_sec, uptime = read_proc_meta(pid)
+        if uptime == 0.0 and ppid == 0:
             continue
+        argv = read_proc_cmdline(pid)
+        create_ms = int(create_sec * 1000)
 
-        tty = read_proc_tty(proc)
+        tty = read_proc_tty(pid)
         cmd_str = " ".join(argv)
         is_daemon = "serve" in argv or tty == "?"
-        cwd = read_proc_cwd(proc)
-        cpu_pct, mem_mb, uptime, children = tracker.measure_tree(pid)
+        cwd = read_proc_cwd(pid)
+        children = read_direct_children(pid)
 
         latest = db_sessions[0] if db_sessions else {}
         busy_sessions = [
@@ -99,7 +97,7 @@ def collect_opencode(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -
             model = str(busy_sessions[0].get("model") or "") if busy_sessions else ""
         else:
             name = str(latest.get("title") or f"opencode-{pid}")
-            status = "BUSY" if (cpu_pct >= 2.0 or children) else "IDLE"
+            status = "BUSY" if children else "IDLE"
             model = str(latest.get("model") or "")
 
         t_in = sum(int(s.get("tokens_input") or 0) for s in busy_sessions)
@@ -120,8 +118,8 @@ def collect_opencode(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -
                 effort="",
                 cwd=cwd,
                 git_branch=get_git_branch(cwd),
-                cpu_pct=cpu_pct,
-                mem_mb=mem_mb,
+                cpu_pct=0.0,
+                mem_mb=0.0,
                 uptime_sec=uptime,
                 tokens_in=t_in,
                 tokens_out=t_out,
@@ -133,7 +131,6 @@ def collect_opencode(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -
                 is_daemon=is_daemon,
                 started_at_ms=create_ms,
                 children=children,
-                cpu_history=tracker.get_history(pid),
             )
         )
     return sessions

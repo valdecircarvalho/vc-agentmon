@@ -1,4 +1,4 @@
-"""Shared process, /proc, git, and read-only SQLite helpers."""
+"""Fast /proc, git, and read-only SQLite helpers (no heavy psutil tree walks)."""
 
 from __future__ import annotations
 
@@ -7,9 +7,25 @@ import sqlite3
 import time
 from pathlib import Path
 
-import psutil
-
 from agent_top.models import ChildProc
+
+_BOOT_TIME: float | None = None
+_CLK_TCK = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
+
+
+def _get_boot_time() -> float:
+    global _BOOT_TIME
+    if _BOOT_TIME is None:
+        try:
+            for line in Path("/proc/stat").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("btime "):
+                    _BOOT_TIME = float(line.split()[1])
+                    break
+        except OSError:
+            pass
+        if _BOOT_TIME is None:
+            _BOOT_TIME = time.time()
+    return _BOOT_TIME
 
 
 def open_sqlite_ro(path: Path) -> sqlite3.Connection | None:
@@ -35,7 +51,6 @@ def get_git_branch(cwd: str) -> str:
             head_file = git_entry / "HEAD"
             break
         if git_entry.is_file():
-            # Worktree: .git is a file containing "gitdir: /path/to/gitdir"
             try:
                 content = git_entry.read_text(encoding="utf-8", errors="ignore").strip()
                 if content.startswith("gitdir:"):
@@ -58,106 +73,81 @@ def get_git_branch(cwd: str) -> str:
         return ""
 
 
-class ProcessTreeTracker:
-    """Maintains psutil.Process instances across ticks for accurate CPU% and tree stats."""
-
-    def __init__(self) -> None:
-        self._proc_cache: dict[int, psutil.Process] = {}
-        self._cpu_hist: dict[int, list[float]] = {}
-
-    def prune(self, live_pids: set[int]) -> None:
-        stale = [pid for pid in self._proc_cache if pid not in live_pids]
-        for pid in stale:
-            self._proc_cache.pop(pid, None)
-            self._cpu_hist.pop(pid, None)
-
-    def _get_proc(self, pid: int) -> psutil.Process | None:
-        proc = self._proc_cache.get(pid)
-        if proc is None:
-            try:
-                proc = psutil.Process(pid)
-                proc.cpu_percent(interval=None)
-                self._proc_cache[pid] = proc
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                return None
-        return proc
-
-    def measure_tree(self, pid: int) -> tuple[float, float, float, list[ChildProc]]:
-        """Return (total_cpu_pct, total_mem_mb, uptime_sec, active_children)."""
-        proc = self._get_proc(pid)
-        if proc is None:
-            return 0.0, 0.0, 0.0, []
-
-        total_cpu = 0.0
-        total_mem = 0.0
-        uptime = 0.0
-        children_info: list[ChildProc] = []
-
-        try:
-            total_cpu += proc.cpu_percent(interval=None)
-            total_mem += proc.memory_info().rss / (1024 * 1024)
-            uptime = max(0.0, time.time() - proc.create_time())
-            descendants = proc.children(recursive=True)
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            return 0.0, 0.0, 0.0, []
-
-        for child in descendants:
-            try:
-                cp = self._get_proc(child.pid)
-                if cp is None:
-                    continue
-                c_cpu = cp.cpu_percent(interval=None)
-                c_mem = cp.memory_info().rss / (1024 * 1024)
-                total_cpu += c_cpu
-                total_mem += c_mem
-                c_name = cp.name()
-                c_cmd = " ".join(cp.cmdline())[:120]
-                children_info.append(
-                    ChildProc(
-                        pid=child.pid,
-                        name=c_name,
-                        cpu_pct=round(c_cpu, 1),
-                        mem_mb=round(c_mem, 1),
-                        cmdline=c_cmd,
-                    )
-                )
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
-
-        children_info.sort(key=lambda c: c.cpu_pct, reverse=True)
-        hist = self._cpu_hist.setdefault(pid, [])
-        hist.append(round(total_cpu, 1))
-        if len(hist) > 30:
-            del hist[:-30]
-
-        return round(total_cpu, 1), round(total_mem, 1), uptime, children_info
-
-    def get_history(self, pid: int) -> list[float]:
-        return list(self._cpu_hist.get(pid, []))
-
-
-def read_proc_tty(proc: psutil.Process) -> str:
+def scan_agent_pids() -> dict[str, list[int]]:
+    """Scan /proc/<pid>/comm directly in <2ms and bucket agent PIDs."""
+    buckets: dict[str, list[int]] = {
+        "claude": [],
+        "codex": [],
+        "agy": [],
+        "opencode": [],
+    }
     try:
-        term = proc.terminal()
-        if term:
-            return term.removeprefix("/dev/")
-    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        with os.scandir("/proc") as it:
+            for entry in it:
+                name = entry.name
+                if not name.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{name}/comm", "r", encoding="utf-8", errors="ignore") as fh:
+                        comm = fh.read().strip().lower()
+                except OSError:
+                    continue
+                if comm == "claude":
+                    buckets["claude"].append(int(name))
+                elif comm in ("codex", "codex-code-mode"):
+                    buckets["codex"].append(int(name))
+                elif comm == "agy":
+                    buckets["agy"].append(int(name))
+                elif comm == "opencode":
+                    buckets["opencode"].append(int(name))
+    except OSError:
+        pass
+    return buckets
+
+
+def read_proc_meta(pid: int) -> tuple[int, float, float]:
+    """Return (ppid, create_time_sec, uptime_sec) from /proc/<pid>/stat."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+        rparen = raw.rfind(")")
+        if rparen == -1:
+            return 0, 0.0, 0.0
+        fields = raw[rparen + 2 :].split()
+        ppid = int(fields[1])
+        start_ticks = int(fields[19])
+        create_sec = _get_boot_time() + (start_ticks / _CLK_TCK)
+        uptime_sec = max(0.0, time.time() - create_sec)
+        return ppid, create_sec, uptime_sec
+    except (OSError, IndexError, ValueError):
+        return 0, 0.0, 0.0
+
+
+def read_proc_cmdline(pid: int) -> list[str]:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        return [a.decode("utf-8", errors="ignore") for a in raw.split(b"\x00") if a]
+    except OSError:
+        return []
+
+
+def read_proc_tty(pid: int) -> str:
+    try:
+        target = os.readlink(f"/proc/{pid}/fd/0")
+        if target.startswith("/dev/pts/") or target.startswith("/dev/tty"):
+            return target.removeprefix("/dev/")
+    except OSError:
         pass
     return "?"
 
 
-def read_proc_cwd(proc: psutil.Process) -> str:
+def read_proc_cwd(pid: int) -> str:
     try:
-        return proc.cwd()
-    except (psutil.NoSuchProcess, psutil.AccessDenied):
-        try:
-            return os.readlink(f"/proc/{proc.pid}/cwd")
-        except OSError:
-            return ""
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return ""
 
 
 def read_proc_env_var(pid: int, key: str) -> str:
-    """Read a single environment variable from /proc/<pid>/environ."""
     prefix = f"{key}="
     try:
         raw = Path(f"/proc/{pid}/environ").read_bytes()
@@ -167,3 +157,28 @@ def read_proc_env_var(pid: int, key: str) -> str:
     except OSError:
         pass
     return ""
+
+
+def read_direct_children(pid: int) -> list[ChildProc]:
+    """Read direct child PIDs via /proc/<pid>/task/*/children (fast, no tree walk)."""
+    child_pids: list[int] = []
+    task_dir = Path(f"/proc/{pid}/task")
+    try:
+        for t in task_dir.iterdir():
+            cfile = t / "children"
+            if cfile.exists():
+                for tok in cfile.read_text(encoding="utf-8", errors="ignore").split():
+                    if tok.isdigit():
+                        child_pids.append(int(tok))
+    except OSError:
+        return []
+
+    children: list[ChildProc] = []
+    for cpid in child_pids[:12]:
+        try:
+            cname = Path(f"/proc/{cpid}/comm").read_text(encoding="utf-8", errors="ignore").strip()
+            cmd = " ".join(read_proc_cmdline(cpid))[:120]
+            children.append(ChildProc(pid=cpid, name=cname, cpu_pct=0.0, mem_mb=0.0, cmdline=cmd))
+        except OSError:
+            continue
+    return children

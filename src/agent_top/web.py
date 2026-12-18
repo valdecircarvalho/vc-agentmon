@@ -443,7 +443,7 @@ async function refresh() {
   } catch (e) { console.error(e); }
 }
 refresh();
-setInterval(refresh, 4000);
+setInterval(refresh, 6000);
 </script>
 </body>
 </html>
@@ -476,7 +476,14 @@ def _read_sessions_ro(db_path: Path, exited: bool = False, limit: int = 150) -> 
         conn.close()
 
 
+_ANALYTICS_CACHE: tuple[float, dict] = (0.0, {})
+
+
 def _read_analytics_ro(db_path: Path) -> dict:
+    global _ANALYTICS_CACHE
+    now = time.time()
+    if (now - _ANALYTICS_CACHE[0]) < 10.0 and _ANALYTICS_CACHE[1]:
+        return _ANALYTICS_CACHE[1]
     conn = open_sqlite_ro(db_path)
     if conn is None:
         return {}
@@ -561,7 +568,7 @@ def _read_analytics_ro(db_path: Path) -> dict:
                 (int(time.time() * 1000) - 6 * 3600 * 1000,),
             ).fetchall()
         ]
-        return {
+        res = {
             "summary": {
                 "total_sessions": len(all_rows),
                 "total_in": tot_in,
@@ -578,6 +585,8 @@ def _read_analytics_ro(db_path: Path) -> dict:
             "timeline": timeline,
             "heatmap": heatmap,
         }
+        _ANALYTICS_CACHE = (now, res)
+        return res
     finally:
         conn.close()
 
