@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import signal
 import time
+from datetime import datetime
 from pathlib import Path
 
 from rich.text import Text
@@ -89,9 +90,15 @@ def _fmt_reset(ts: int | None) -> str:
     if not ts:
         return ""
     sec = max(0, int(ts - time.time()))
+    dt = datetime.fromtimestamp(ts)
+    if sec >= 86400:
+        d, rem = divmod(sec, 86400)
+        h = rem // 3600
+        return f"({d}d{h}h · {dt.strftime('%d/%m %H:%M')})"
     h, rem = divmod(sec, 3600)
     m = rem // 60
-    return f"({h}h{m:02d}m)" if h else f"({m}m)"
+    dur = f"{h}h{m:02d}m" if h else f"{m}m"
+    return f"({dur} · {dt.strftime('%H:%M')})"
 
 
 def _quota_bar_str(rem: int, width: int = 8) -> str:
