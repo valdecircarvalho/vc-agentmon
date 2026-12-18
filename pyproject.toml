@@ -1,0 +1,19 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agent-top"
+version = "0.1.0"
+description = "htop/btop-style TUI monitor for Claude Code, Codex, Antigravity (agy), and OpenCode sessions with SQLite history"
+requires-python = ">=3.11"
+dependencies = [
+    "psutil>=6.0.0",
+    "textual>=1.0.0",
+]
+
+[project.scripts]
+agent-top = "agent_top.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agent_top"]

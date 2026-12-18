@@ -1,0 +1,184 @@
+"""Claude Code session collector (~/.claude/sessions/*.json + incremental JSONL usage)."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import psutil
+
+from agent_top.collectors.proc_utils import (
+    ProcessTreeTracker,
+    get_git_branch,
+    read_proc_cwd,
+    read_proc_tty,
+)
+from agent_top.models import AgentSession
+
+CLAUDE_DIR = Path.home() / ".claude"
+SESSIONS_DIR = CLAUDE_DIR / "sessions"
+PROJECTS_DIR = CLAUDE_DIR / "projects"
+
+# Cache incremental JSONL state: {path: {"offset": int, "in": int, "out": int, "cache": int, "model": str, "prompt": str}}
+_JSONL_CACHE: dict[Path, dict] = {}
+
+
+def _encode_cwd(cwd: str) -> str:
+    return re.sub(r"[/.]", "-", cwd)
+
+
+def _read_jsonl_incremental(cwd: str, session_id: str) -> dict:
+    if not cwd or not session_id:
+        return {}
+    jsonl_path = PROJECTS_DIR / _encode_cwd(cwd) / f"{session_id}.jsonl"
+    if not jsonl_path.exists():
+        return {}
+
+    state = _JSONL_CACHE.setdefault(
+        jsonl_path,
+        {"offset": 0, "in": 0, "out": 0, "cache": 0, "model": "", "prompt": ""},
+    )
+    try:
+        size = jsonl_path.stat().st_size
+        if size < state["offset"]:
+            state["offset"] = 0
+            state["in"] = state["out"] = state["cache"] = 0
+        if size == state["offset"]:
+            return state
+
+        with jsonl_path.open("r", encoding="utf-8", errors="ignore") as fh:
+            fh.seek(state["offset"])
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+
+                if not state["prompt"] and obj.get("type") == "user":
+                    msg = obj.get("message", {})
+                    content = msg.get("content") if isinstance(msg, dict) else None
+                    if isinstance(content, str) and content.strip():
+                        state["prompt"] = content.strip().splitlines()[0][:160]
+                    elif isinstance(content, list):
+                        for block in content:
+                            if isinstance(block, dict) and block.get("type") == "text":
+                                txt = block.get("text", "").strip()
+                                if txt:
+                                    state["prompt"] = txt.splitlines()[0][:160]
+                                    break
+
+                msg = obj.get("message")
+                if isinstance(msg, dict):
+                    if msg.get("model"):
+                        state["model"] = str(msg["model"])
+                    usage = msg.get("usage")
+                    if isinstance(usage, dict):
+                        state["in"] += int(usage.get("input_tokens", 0) or 0)
+                        state["out"] += int(usage.get("output_tokens", 0) or 0)
+                        state["cache"] += int(usage.get("cache_read_input_tokens", 0) or 0)
+                        state["cache"] += int(usage.get("cache_creation_input_tokens", 0) or 0)
+            state["offset"] = fh.tell()
+    except OSError:
+        pass
+    return state
+
+
+def _parse_cmdline_flags(argv: list[str]) -> tuple[str, str, str]:
+    """Extract (--model, --effort, -n name) from claude argv."""
+    model = ""
+    effort = ""
+    name = ""
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--model" and i + 1 < len(argv):
+            model = argv[i + 1]
+            i += 2
+        elif arg == "--effort" and i + 1 < len(argv):
+            effort = argv[i + 1]
+            i += 2
+        elif arg in ("-n", "--name") and i + 1 < len(argv):
+            name = argv[i + 1]
+            i += 2
+        else:
+            i += 1
+    return model, effort, name
+
+
+def collect_claude(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> list[AgentSession]:
+    sessions: list[AgentSession] = []
+    for proc in procs:
+        try:
+            pid = proc.pid
+            ppid = proc.ppid()
+            argv = proc.cmdline()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+
+        meta: dict = {}
+        meta_file = SESSIONS_DIR / f"{pid}.json"
+        if meta_file.exists():
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                meta = {}
+
+        flag_model, flag_effort, flag_name = _parse_cmdline_flags(argv)
+        session_id = str(meta.get("sessionId", ""))
+        cwd = str(meta.get("cwd") or read_proc_cwd(proc))
+        name = str(meta.get("name") or flag_name or "")
+        raw_status = str(meta.get("status") or "").upper()
+
+        cpu_pct, mem_mb, uptime, children = tracker.measure_tree(pid)
+        jstats = _read_jsonl_incremental(cwd, session_id)
+
+        if not name:
+            name = jstats.get("prompt") or Path(cwd).name or f"claude-{pid}"
+
+        if raw_status in ("BUSY", "RUNNING", "THINKING", "TOOL"):
+            status = "BUSY"
+        elif raw_status == "SHELL":
+            status = "BUSY" if (children or cpu_pct >= 2.0) else "SHELL"
+        elif cpu_pct >= 2.0 or children:
+            status = "BUSY"
+        else:
+            status = "IDLE"
+
+        tokens_in = int(jstats.get("in", 0))
+        tokens_out = int(jstats.get("out", 0))
+        tokens_cache = int(jstats.get("cache", 0))
+
+        sessions.append(
+            AgentSession(
+                session_key=f"claude:{session_id or pid}",
+                tool="claude",
+                pid=pid,
+                ppid=ppid,
+                tty=read_proc_tty(proc),
+                status=status,
+                name=name,
+                model=flag_model or str(jstats.get("model", "")),
+                effort=flag_effort,
+                cwd=cwd,
+                git_branch=get_git_branch(cwd),
+                cpu_pct=cpu_pct,
+                mem_mb=mem_mb,
+                uptime_sec=uptime,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                tokens_cache=tokens_cache,
+                tokens_total=tokens_in + tokens_out + tokens_cache,
+                session_id=session_id,
+                prompt_preview=str(jstats.get("prompt", "")),
+                cmdline=" ".join(argv)[:240],
+                started_at_ms=int(meta.get("startedAt", 0) or 0),
+                updated_at_ms=int(meta.get("updatedAt", 0) or 0),
+                children=children,
+                cpu_history=tracker.get_history(pid),
+            )
+        )
+    return sessions

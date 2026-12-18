@@ -1,0 +1,456 @@
+"""Textual TUI application for agent-top."""
+
+from __future__ import annotations
+
+import os
+import signal
+import time
+from pathlib import Path
+
+from rich.text import Text
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Vertical
+from textual.widgets import DataTable, Footer, Header, Input, Static
+
+from agent_top.collectors import AgentCollector
+from agent_top.db import HistoryStore
+from agent_top.models import AgentSession
+
+SPARK_CHARS = "▁▂▃▄▅▆▇█"
+
+TOOL_COLORS = {
+    "claude": "bold #d97757",
+    "codex": "bold #10a37f",
+    "agy": "bold #4285f4",
+    "opencode": "bold #a855f7",
+}
+
+STATE_COLORS = {
+    "BUSY": "bold green",
+    "SHELL": "bold yellow",
+    "IDLE": "dim white",
+    "DAEMON": "cyan",
+    "EXITED": "red",
+}
+
+SORT_MODES = ["cpu", "mem", "uptime", "tool", "tokens"]
+
+
+def _fmt_uptime(sec: float) -> str:
+    s = int(sec)
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m{s % 60:02d}s"
+    h = s // 3600
+    m = (s % 3600) // 60
+    if h < 24:
+        return f"{h}h{m:02d}m"
+    return f"{h // 24}d{h % 24}h"
+
+
+def _fmt_tokens(s: AgentSession) -> str:
+    if s.tool == "agy" and s.step_count > 0:
+        return f"{s.step_count} steps"
+    t = s.tokens_total
+    if t <= 0:
+        return "-"
+    if t >= 1_000_000:
+        return f"{t / 1_000_000:.1f}M"
+    if t >= 1_000:
+        return f"{t / 1_000:.1f}k"
+    return str(t)
+
+
+def _fmt_spark(values: list[float]) -> str:
+    if not values:
+        return "─"
+    tail = values[-10:]
+    peak = max(max(tail), 10.0)
+    return "".join(
+        SPARK_CHARS[min(len(SPARK_CHARS) - 1, int((v / peak) * (len(SPARK_CHARS) - 1)))]
+        for v in tail
+    )
+
+
+def _short_cwd(cwd: str) -> str:
+    if not cwd:
+        return "-"
+    home = str(Path.home())
+    if cwd.startswith(home):
+        cwd = "~" + cwd[len(home) :]
+    if len(cwd) > 34:
+        return "…" + cwd[-33:]
+    return cwd
+
+
+class AgentTopApp(App[None]):
+    """Interactive btop/htop-style TUI for AI coding agents."""
+
+    TITLE = "agent-top"
+    SUB_TITLE = "Claude · Codex · Agy · OpenCode"
+
+    CSS = """
+    Screen {
+        background: #0d1117;
+        color: #e6edf3;
+    }
+    #summary-bar {
+        height: 3;
+        padding: 0 1;
+        background: #161b22;
+        border-bottom: solid #30363d;
+    }
+    #search-input {
+        display: none;
+        dock: top;
+        margin: 0 1;
+    }
+    #search-input.visible {
+        display: block;
+    }
+    #main-table {
+        height: 1fr;
+    }
+    #detail-pane {
+        height: 10;
+        padding: 0 1;
+        background: #161b22;
+        border-top: solid #30363d;
+    }
+    #detail-pane.hidden {
+        display: none;
+    }
+    """
+
+    BINDINGS = [
+        Binding("q", "quit", "Quit"),
+        Binding("0", "filter_tool('all')", "All"),
+        Binding("1", "filter_tool('claude')", "Claude"),
+        Binding("2", "filter_tool('codex')", "Codex"),
+        Binding("3", "filter_tool('agy')", "Agy"),
+        Binding("4", "filter_tool('opencode')", "OpenCode"),
+        Binding("s", "cycle_sort", "Sort"),
+        Binding("t", "toggle_daemons", "Daemons"),
+        Binding("d", "toggle_details", "Details"),
+        Binding("h", "toggle_history", "History"),
+        Binding("slash", "open_search", "Search"),
+        Binding("space", "toggle_pause", "Pause"),
+        Binding("k", "kill_selected", "Kill"),
+        Binding("escape", "clear_search", "Clear", show=False),
+    ]
+
+    def __init__(self, interval: float = 1.5, db_path: Path | None = None) -> None:
+        super().__init__()
+        self.interval = interval
+        self.collector = AgentCollector()
+        self.store = HistoryStore(db_path) if db_path else HistoryStore()
+        self.sessions: list[AgentSession] = []
+        self.visible_sessions: list[AgentSession] = []
+        self.tool_filter: str = "all"
+        self.sort_idx: int = 0
+        self.show_daemons: bool = True
+        self.show_details: bool = True
+        self.show_history: bool = False
+        self.paused: bool = False
+        self.search_query: str = ""
+        self._tick_count: int = 0
+        self._kill_confirm: tuple[int, float] | None = None
+        self._status_notice: str = ""
+
+    def compose(self) -> ComposeResult:
+        yield Header(show_clock=True)
+        with Vertical():
+            yield Static(id="summary-bar")
+            yield Input(placeholder="Filter by name, model, cwd, branch, pid... (Esc to clear)", id="search-input")
+            yield DataTable(id="main-table", cursor_type="row", zebra_stripes=True)
+            yield Static(id="detail-pane")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        table = self.query_one("#main-table", DataTable)
+        table.add_columns(
+            "TOOL", "PID", "TTY", "STATE", "NAME / TASK", "MODEL", "CWD / BRANCH", "CPU%", "MEM", "TOK/STEP", "UPTIME", "LOAD"
+        )
+        # Prime psutil cpu_percent counters before first displayed tick
+        self.collector.collect()
+        self.refresh_data()
+        self.set_interval(self.interval, self._on_timer)
+
+    def on_unmount(self) -> None:
+        self.store.close()
+
+    def _on_timer(self) -> None:
+        if not self.paused and not self.show_history:
+            self.refresh_data()
+
+    def refresh_data(self) -> None:
+        self._tick_count += 1
+        self.sessions = self.collector.collect()
+        # Sample metrics to SQLite every 4th tick (~6s) to keep DB lean, always upsert sessions
+        self.store.record_snapshot(self.sessions, sample_metrics=(self._tick_count % 4 == 1))
+        self._render_all()
+
+    def _filtered_sorted(self) -> list[AgentSession]:
+        items = self.sessions
+        if self.tool_filter != "all":
+            items = [s for s in items if s.tool == self.tool_filter]
+        if not self.show_daemons:
+            items = [s for s in items if not s.is_daemon]
+        if self.search_query:
+            q = self.search_query.lower()
+            items = [
+                s
+                for s in items
+                if q in s.name.lower()
+                or q in s.cwd.lower()
+                or q in s.git_branch.lower()
+                or q in s.model.lower()
+                or q in str(s.pid)
+                or q in s.tool.lower()
+            ]
+
+        mode = SORT_MODES[self.sort_idx]
+        if mode == "cpu":
+            items.sort(key=lambda s: (s.cpu_pct, s.mem_mb), reverse=True)
+        elif mode == "mem":
+            items.sort(key=lambda s: (s.mem_mb, s.cpu_pct), reverse=True)
+        elif mode == "uptime":
+            items.sort(key=lambda s: s.uptime_sec, reverse=True)
+        elif mode == "tokens":
+            items.sort(key=lambda s: (s.tokens_total, s.step_count), reverse=True)
+        elif mode == "tool":
+            items.sort(key=lambda s: (s.tool, -s.cpu_pct))
+        return items
+
+    def _render_all(self) -> None:
+        self._render_summary()
+        if self.show_history:
+            self._render_history_table()
+        else:
+            self._render_live_table()
+        self._render_detail()
+
+    def _render_summary(self) -> None:
+        counts = {"claude": 0, "codex": 0, "agy": 0, "opencode": 0}
+        busy = 0
+        total_cpu = 0.0
+        total_mem = 0.0
+        total_tokens = 0
+        for s in self.sessions:
+            counts[s.tool] = counts.get(s.tool, 0) + 1
+            if s.status == "BUSY":
+                busy += 1
+            total_cpu += s.cpu_pct
+            total_mem += s.mem_mb
+            total_tokens += s.tokens_total
+
+        load1, load5, _ = os.getloadavg()
+        mode_lbl = "[bold magenta]HISTORY[/]" if self.show_history else ("[bold yellow]PAUSED[/]" if self.paused else "[bold green]LIVE[/]")
+        notice = f"  [bold yellow]{self._status_notice}[/]" if self._status_notice else ""
+
+        line1 = (
+            f"{mode_lbl}  "
+            f"[{TOOL_COLORS['claude']}]Claude:{counts['claude']}[/]  "
+            f"[{TOOL_COLORS['codex']}]Codex:{counts['codex']}[/]  "
+            f"[{TOOL_COLORS['agy']}]Agy:{counts['agy']}[/]  "
+            f"[{TOOL_COLORS['opencode']}]OpenCode:{counts['opencode']}[/]  "
+            f"| [bold]Busy:[/] {busy}/{len(self.sessions)}  "
+            f"| [bold]CPU:[/] {total_cpu:.1f}%  "
+            f"| [bold]RAM:[/] {total_mem / 1024:.2f} GB  "
+            f"| [bold]Load:[/] {load1:.2f} {load5:.2f}"
+        )
+        line2 = (
+            f"[dim]Filter:[/] {self.tool_filter.upper()}  "
+            f"[dim]Sort:[/] {SORT_MODES[self.sort_idx].upper()}  "
+            f"[dim]Daemons:[/] {'ON' if self.show_daemons else 'OFF'}  "
+            f"[dim]Tokens(active):[/] {total_tokens:,}  "
+            f"[dim]DB:[/] {self.store.db_path}"
+            f"{notice}"
+        )
+        self.query_one("#summary-bar", Static).update(f"{line1}\n{line2}")
+
+    def _render_live_table(self) -> None:
+        table = self.query_one("#main-table", DataTable)
+        selected_key = self._current_row_key()
+
+        self.visible_sessions = self._filtered_sorted()
+        table.clear()
+
+        for s in self.visible_sessions:
+            cwd_disp = _short_cwd(s.cwd)
+            if s.git_branch:
+                cwd_disp = f"{cwd_disp} ({s.git_branch[:16]})"
+            cpu_style = "bold red" if s.cpu_pct >= 50 else ("bold yellow" if s.cpu_pct >= 10 else "white")
+
+            table.add_row(
+                Text(s.tool.upper(), style=TOOL_COLORS.get(s.tool, "white")),
+                str(s.pid),
+                s.tty,
+                Text(s.status, style=STATE_COLORS.get(s.status, "white")),
+                s.name[:34],
+                (s.model or "-")[:18],
+                cwd_disp[:46],
+                Text(f"{s.cpu_pct:5.1f}%", style=cpu_style),
+                f"{s.mem_mb:6.0f}M",
+                _fmt_tokens(s),
+                _fmt_uptime(s.uptime_sec),
+                _fmt_spark(s.cpu_history),
+                key=s.session_key,
+            )
+
+        if selected_key and self.visible_sessions:
+            for idx, s in enumerate(self.visible_sessions):
+                if s.session_key == selected_key:
+                    table.move_cursor(row=idx)
+                    break
+
+    def _render_history_table(self) -> None:
+        table = self.query_one("#main-table", DataTable)
+        table.clear()
+        rows = self.store.get_recent_history(limit=80)
+        for r in rows:
+            dur = max(0.0, (r["ended_at_ms"] - r["started_at_ms"]) / 1000.0)
+            tok = r["tokens_total"]
+            tok_str = f"{tok / 1000:.1f}k" if tok >= 1000 else (str(tok) if tok else "-")
+            table.add_row(
+                Text(str(r["tool"]).upper(), style=TOOL_COLORS.get(r["tool"], "white")),
+                str(r["pid"]),
+                str(r["tty"]),
+                Text("EXITED", style="red"),
+                str(r["name"])[:34],
+                (str(r["model"]) or "-")[:18],
+                _short_cwd(str(r["cwd"]))[:46],
+                f"{r['peak_cpu_pct']:5.1f}%",
+                f"{r['peak_mem_mb']:6.0f}M",
+                tok_str,
+                _fmt_uptime(dur),
+                "hist",
+                key=str(r["session_key"]),
+            )
+
+    def _current_row_key(self) -> str | None:
+        table = self.query_one("#main-table", DataTable)
+        if table.row_count == 0 or table.cursor_row < 0:
+            return None
+        try:
+            row_key, _ = table.coordinate_to_cell_key((table.cursor_row, 0))
+            return str(row_key.value)
+        except Exception:
+            return None
+
+    def _selected_session(self) -> AgentSession | None:
+        key = self._current_row_key()
+        if not key:
+            return None
+        for s in self.visible_sessions:
+            if s.session_key == key:
+                return s
+        return None
+
+    def _render_detail(self) -> None:
+        pane = self.query_one("#detail-pane", Static)
+        if not self.show_details:
+            pane.add_class("hidden")
+            return
+        pane.remove_class("hidden")
+
+        s = self._selected_session()
+        if s is None:
+            pane.update("[dim]Select a session row to inspect cmdline, prompt, tokens, and child processes.[/]")
+            return
+
+        children_txt = "none"
+        if s.children:
+            top_c = ", ".join(f"{c.name}({c.pid}: {c.cpu_pct:.1f}%/{c.mem_mb:.0f}M)" for c in s.children[:5])
+            if len(s.children) > 5:
+                top_c += f" +{len(s.children) - 5} more"
+            children_txt = top_c
+
+        prompt = s.prompt_preview or "-"
+        tok_detail = (
+            f"in={s.tokens_in:,} out={s.tokens_out:,} cache={s.tokens_cache:,} total={s.tokens_total:,}"
+            if s.tokens_total
+            else f"steps={s.step_count}" if s.step_count else "-"
+        )
+        text = (
+            f"[bold]{s.tool.upper()}[/] [cyan]{s.name}[/]  "
+            f"[dim]pid=[/]{s.pid}  [dim]sid=[/]{s.session_id or '-'}  "
+            f"[dim]effort=[/]{s.effort or '-'}  [dim]tokens=[/]{tok_detail}\n"
+            f"[dim]cwd:[/] {s.cwd}  [dim]branch:[/] {s.git_branch or '-'}\n"
+            f"[dim]prompt:[/] {prompt}\n"
+            f"[dim]children({len(s.children)}):[/] {children_txt}\n"
+            f"[dim]cmd:[/] {s.cmdline}"
+        )
+        pane.update(text)
+
+    def on_data_table_row_highlighted(self, _: DataTable.RowHighlighted) -> None:
+        self._render_detail()
+
+    def on_data_table_row_selected(self, _: DataTable.RowSelected) -> None:
+        self.action_toggle_details()
+
+    def action_filter_tool(self, tool: str) -> None:
+        self.tool_filter = tool
+        self._render_all()
+
+    def action_cycle_sort(self) -> None:
+        self.sort_idx = (self.sort_idx + 1) % len(SORT_MODES)
+        self._render_all()
+
+    def action_toggle_daemons(self) -> None:
+        self.show_daemons = not self.show_daemons
+        self._render_all()
+
+    def action_toggle_details(self) -> None:
+        self.show_details = not self.show_details
+        self._render_detail()
+
+    def action_toggle_history(self) -> None:
+        self.show_history = not self.show_history
+        self._render_all()
+
+    def action_toggle_pause(self) -> None:
+        self.paused = not self.paused
+        self._render_summary()
+
+    def action_open_search(self) -> None:
+        inp = self.query_one("#search-input", Input)
+        inp.add_class("visible")
+        inp.focus()
+
+    def action_clear_search(self) -> None:
+        inp = self.query_one("#search-input", Input)
+        inp.value = ""
+        self.search_query = ""
+        inp.remove_class("visible")
+        self.query_one("#main-table", DataTable).focus()
+        self._render_all()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "search-input":
+            self.search_query = event.value.strip()
+            self._render_all()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "search-input":
+            self.query_one("#main-table", DataTable).focus()
+
+    def action_kill_selected(self) -> None:
+        s = self._selected_session()
+        if s is None or self.show_history:
+            return
+        now = time.time()
+        if self._kill_confirm and self._kill_confirm[0] == s.pid and (now - self._kill_confirm[1]) < 3.0:
+            try:
+                os.kill(s.pid, signal.SIGTERM)
+                self._status_notice = f"Sent SIGTERM to {s.tool} ({s.pid})"
+            except OSError as exc:
+                self._status_notice = f"Kill failed: {exc}"
+            self._kill_confirm = None
+            self.refresh_data()
+        else:
+            self._kill_confirm = (s.pid, now)
+            self._status_notice = f"Press 'k' again within 3s to SIGTERM {s.tool} PID {s.pid}"
+            self._render_summary()
