@@ -1,0 +1,113 @@
+"""Read recent conversation turns for Claude, Codex, and Agy sessions."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from agent_top.collectors.agy import AGY_DB
+from agent_top.collectors.proc_utils import open_sqlite_ro
+from agent_top.models import AgentSession
+
+
+def _tail_lines(path: Path, max_bytes: int = 250_000) -> list[str]:
+    if not path.exists():
+        return []
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+                fh.readline()  # discard partial line
+            return fh.read().decode("utf-8", errors="ignore").splitlines()
+    except OSError:
+        return []
+
+
+def read_recent_turns(session: AgentSession, limit: int = 12) -> list[tuple[str, str]]:
+    """Return list of (role_label, text_snippet) for the selected session."""
+    if session.tool == "claude" and session.session_id and session.cwd:
+        encoded = re.sub(r"[/.]", "-", session.cwd)
+        jpath = Path.home() / ".claude" / "projects" / encoded / f"{session.session_id}.jsonl"
+        turns: list[tuple[str, str]] = []
+        for line in _tail_lines(jpath):
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            otype = obj.get("type")
+            msg = obj.get("message")
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content")
+            if otype == "user":
+                if isinstance(content, str) and content.strip():
+                    turns.append(("USER", content.strip().replace("\n", " ")[:240]))
+                elif isinstance(content, list):
+                    for b in content:
+                        if isinstance(b, dict) and b.get("type") == "text" and b.get("text", "").strip():
+                            turns.append(("USER", b["text"].strip().replace("\n", " ")[:240]))
+            elif otype == "assistant" and isinstance(content, list):
+                for b in content:
+                    if not isinstance(b, dict):
+                        continue
+                    bt = b.get("type")
+                    if bt == "tool_use":
+                        turns.append(("TOOL", f"{b.get('name', '?')}"))
+                    elif bt == "text" and b.get("text", "").strip():
+                        turns.append(("ASSISTANT", b["text"].strip().replace("\n", " ")[:240]))
+        return turns[-limit:]
+
+    if session.tool == "codex" and session.session_id:
+        acct = session.account
+        home = Path.home() / (".codex" if acct in ("", "default") else f".codex-{acct}")
+        conn = open_sqlite_ro(home / "state_5.sqlite")
+        rpath_str = ""
+        if conn:
+            try:
+                row = conn.execute("SELECT rollout_path FROM threads WHERE id = ?", (session.session_id,)).fetchone()
+                if row:
+                    rpath_str = str(row["rollout_path"] or "")
+            finally:
+                conn.close()
+        if rpath_str:
+            turns = []
+            for line in _tail_lines(Path(rpath_str)):
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                payload = obj.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                if obj.get("type") == "event_msg":
+                    pt = payload.get("type")
+                    if pt == "user_message" and payload.get("message"):
+                        turns.append(("USER", str(payload["message"]).replace("\n", " ")[:240]))
+                    elif pt == "agent_message" and payload.get("message"):
+                        turns.append(("ASSISTANT", str(payload["message"]).replace("\n", " ")[:240]))
+                elif obj.get("type") == "response_item" and payload.get("type") == "function_call":
+                    turns.append(("TOOL", str(payload.get("name", "?"))))
+            return turns[-limit:]
+
+    if session.tool == "agy" and session.session_id:
+        conn = open_sqlite_ro(AGY_DB)
+        if conn:
+            try:
+                row = conn.execute(
+                    "SELECT title, preview, step_count, status FROM conversation_summaries WHERE conversation_id = ?",
+                    (session.session_id,),
+                ).fetchone()
+                if row:
+                    return [
+                        ("TITLE", str(row["title"] or "-")),
+                        ("STATUS", f"{row['status']} ({row['step_count']} steps)"),
+                        ("PREVIEW", str(row["preview"] or "-")[:400]),
+                    ]
+            finally:
+                conn.close()
+
+    if session.prompt_preview:
+        return [("PROMPT", session.prompt_preview)]
+    return [("INFO", "No transcript turns found for this session.")]

@@ -10,7 +10,8 @@ from pathlib import Path
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Vertical
+from textual.containers import Vertical, VerticalScroll
+from textual.screen import ModalScreen
 from textual.widgets import DataTable, Footer, Header, Input, Static
 
 from agent_top.collectors import AgentCollector
@@ -19,6 +20,7 @@ from agent_top.collectors.codex import refresh_all_codex_quotas
 from agent_top.collectors.opencode import get_opencode_totals
 from agent_top.db import HistoryStore
 from agent_top.models import AgentSession
+from agent_top.transcript import read_recent_turns
 
 SPARK_CHARS = "▁▂▃▄▅▆▇█"
 
@@ -31,6 +33,7 @@ TOOL_COLORS = {
 
 STATE_COLORS = {
     "BUSY": "bold green",
+    "WAIT": "bold #f59e0b",
     "SHELL": "bold yellow",
     "IDLE": "dim white",
     "DAEMON": "cyan",
@@ -159,6 +162,61 @@ def _short_cwd(cwd: str) -> str:
     return cwd
 
 
+class ConversationModal(ModalScreen[None]):
+    """Modal displaying recent conversation turns for the selected session."""
+
+    BINDINGS = [
+        Binding("escape", "dismiss", "Close"),
+        Binding("q", "dismiss", "Close"),
+        Binding("v", "dismiss", "Close"),
+    ]
+
+    CSS = """
+    ConversationModal {
+        align: center middle;
+    }
+    #conv-dialog {
+        width: 88%;
+        height: 80%;
+        background: #161b22;
+        border: solid #58a6ff;
+        padding: 1 2;
+    }
+    #conv-header {
+        height: 2;
+        border-bottom: solid #30363d;
+        margin-bottom: 1;
+    }
+    """
+
+    def __init__(self, session: AgentSession) -> None:
+        super().__init__()
+        self.session = session
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="conv-dialog"):
+            yield Static(
+                f"[bold cyan]{self.session.tool.upper()}[/] {self.session.name}  "
+                f"[dim](pid={self.session.pid} · Esc/q/v to close)[/]",
+                id="conv-header",
+            )
+            with VerticalScroll():
+                turns = read_recent_turns(self.session, limit=16)
+                role_colors = {
+                    "USER": "bold #58a6ff",
+                    "ASSISTANT": "bold #3fb950",
+                    "TOOL": "bold #d2a8ff",
+                    "TITLE": "bold cyan",
+                    "STATUS": "yellow",
+                    "PREVIEW": "white",
+                }
+                lines = [
+                    f"[{role_colors.get(role, 'white')}]{role:9s}[/] {text}"
+                    for role, text in turns
+                ]
+                yield Static("\n".join(lines))
+
+
 class AgentTopApp(App[None]):
     """Interactive btop/htop-style TUI for AI coding agents."""
 
@@ -215,6 +273,8 @@ class AgentTopApp(App[None]):
         Binding("t", "toggle_daemons", "Daemons"),
         Binding("d", "toggle_details", "Details"),
         Binding("h", "toggle_history", "History"),
+        Binding("w", "toggle_wait_filter", "Wait"),
+        Binding("v", "view_conversation", "View"),
         Binding("slash", "open_search", "Search"),
         Binding("space", "toggle_pause", "Pause"),
         Binding("k", "kill_selected", "Kill"),
@@ -233,6 +293,7 @@ class AgentTopApp(App[None]):
         self.show_daemons: bool = True
         self.show_details: bool = True
         self.show_history: bool = False
+        self.only_wait: bool = False
         self.paused: bool = False
         self.search_query: str = ""
         self._tick_count: int = 0
@@ -277,6 +338,8 @@ class AgentTopApp(App[None]):
         items = self.sessions
         if self.tool_filter != "all":
             items = [s for s in items if s.tool == self.tool_filter]
+        if self.only_wait:
+            items = [s for s in items if s.status == "WAIT"]
         if not self.show_daemons:
             items = [s for s in items if not s.is_daemon]
         if self.search_query:
@@ -335,19 +398,23 @@ class AgentTopApp(App[None]):
         mode_lbl = "[bold magenta]HISTORY[/]" if self.show_history else ("[bold yellow]PAUSED[/]" if self.paused else "[bold green]LIVE[/]")
         notice = f"  [bold yellow]{self._status_notice}[/]" if self._status_notice else ""
 
+        wait_cnt = sum(1 for s in self.sessions if s.status == "WAIT")
+        wait_seg = f"  [bold #f59e0b]WAIT:{wait_cnt}[/]" if wait_cnt else ""
         line1 = (
             f"{mode_lbl}  "
             f"[{TOOL_COLORS['claude']}]Claude:{counts['claude']}[/]  "
             f"[{TOOL_COLORS['codex']}]Codex:{counts['codex']}[/]  "
             f"[{TOOL_COLORS['agy']}]Agy:{counts['agy']}[/]  "
-            f"[{TOOL_COLORS['opencode']}]OpenCode:{counts['opencode']}[/]  "
+            f"[{TOOL_COLORS['opencode']}]OpenCode:{counts['opencode']}[/]"
+            f"{wait_seg}  "
             f"| [bold]Busy:[/] {busy}/{len(self.sessions)}  "
             f"| [bold]CPU:[/] {total_cpu:.1f}%  "
             f"| [bold]RAM:[/] {total_mem / 1024:.2f} GB  "
             f"| [bold]Load:[/] {load1:.2f} {load5:.2f}"
         )
+        wait_filter_lbl = " [bold #f59e0b](WAIT ONLY)[/]" if self.only_wait else ""
         line2 = (
-            f"[dim]Filter:[/] {self.tool_filter.upper()}  "
+            f"[dim]Filter:[/] {self.tool_filter.upper()}{wait_filter_lbl}  "
             f"[dim]Sort:[/] {SORT_MODES[self.sort_idx].upper()}  "
             f"[dim]Daemons:[/] {'ON' if self.show_daemons else 'OFF'}  "
             f"[dim]Tokens(active):[/] {total_tokens:,}"
@@ -503,6 +570,15 @@ class AgentTopApp(App[None]):
     def action_toggle_history(self) -> None:
         self.show_history = not self.show_history
         self._render_all()
+
+    def action_toggle_wait_filter(self) -> None:
+        self.only_wait = not self.only_wait
+        self._render_all()
+
+    def action_view_conversation(self) -> None:
+        s = self._selected_session()
+        if s is not None and not self.show_history:
+            self.push_screen(ConversationModal(s))
 
     def action_toggle_pause(self) -> None:
         self.paused = not self.paused

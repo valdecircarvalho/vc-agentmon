@@ -230,7 +230,13 @@ def collect_codex(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> l
                 if matched
                 else ""
             ) or f"codex-{pid}"
-            status = "BUSY" if (cpu_pct >= 2.0 or children) else "IDLE"
+            last_act = str(rstats.get("action") or "")
+            if cpu_pct >= 2.0 or children:
+                status = "BUSY"
+            elif last_act == "reply" or last_act.startswith("tool:"):
+                status = "WAIT"
+            else:
+                status = "IDLE"
 
         session_id = str(matched.get("id", "")) if matched else ""
         t_in = int(rstats.get("in") or 0)

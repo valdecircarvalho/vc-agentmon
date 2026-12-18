@@ -204,12 +204,15 @@ def collect_claude(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> 
         if not name:
             name = jstats.get("prompt") or Path(cwd).name or f"claude-{pid}"
 
+        last_act = str(jstats.get("action", ""))
         if raw_status in ("BUSY", "RUNNING", "THINKING", "TOOL"):
             status = "BUSY"
         elif raw_status == "SHELL":
             status = "BUSY" if (children or cpu_pct >= 2.0) else "SHELL"
         elif cpu_pct >= 2.0 or children:
             status = "BUSY"
+        elif last_act == "reply" or last_act.startswith("tool:"):
+            status = "WAIT"
         else:
             status = "IDLE"
 
