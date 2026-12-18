@@ -14,6 +14,7 @@ from rich.table import Table
 from agent_top.app import AgentTopApp, _fmt_num, _fmt_tokens, _fmt_tool_label, _fmt_uptime, _short_cwd
 from agent_top.collectors import AgentCollector
 from agent_top.db import HistoryStore
+from agent_top.web import run_web_server
 
 
 def _print_list(sessions: list) -> None:
@@ -83,9 +84,18 @@ def main() -> None:
     parser.add_argument("-l", "--list", action="store_true", help="Print live sessions table and exit")
     parser.add_argument("-j", "--json", action="store_true", help="Dump live sessions as JSON and exit")
     parser.add_argument("--history", action="store_true", help="Show exited sessions from SQLite history and exit")
+    parser.add_argument("--web", action="store_true", help="Start web dashboard reading from SQLite")
+    parser.add_argument("--serve", action="store_true", help="Run background SQLite collector + web dashboard together")
+    parser.add_argument("--host", default="0.0.0.0", help="Web server bind host (default: 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=8765, help="Web server port (default: 8765)")
     parser.add_argument("-i", "--interval", type=float, default=1.5, help="Refresh interval in seconds (default: 1.5)")
     parser.add_argument("--db", type=Path, default=None, help="Custom SQLite history DB path")
     args = parser.parse_args()
+
+    if args.serve or args.web:
+        collect_int = max(2.0, args.interval if args.interval != 1.5 else 5.0) if args.serve else None
+        run_web_server(host=args.host, port=args.port, db_path=args.db, collect_interval=collect_int)
+        return
 
     if args.history:
         _print_history(args.db)

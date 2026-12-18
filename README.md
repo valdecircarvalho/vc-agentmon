@@ -45,6 +45,8 @@ vcagentmon -i 1.0       # Custom refresh interval (seconds)
 vcagentmon --list       # Print live snapshot table and exit
 vcagentmon --history    # Show exited sessions from SQLite history
 vcagentmon --json       # Dump live sessions as JSON
+vcagentmon --serve      # Run 24/7 background SQLite collector + web dashboard (port 8765)
+vcagentmon --web        # Run web dashboard only (reading SQLite)
 ```
 
 ## TUI Keybindings
