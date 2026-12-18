@@ -40,6 +40,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     tokens_cache    INTEGER DEFAULT 0,
     tokens_total    INTEGER DEFAULT 0,
     cost_usd        REAL DEFAULT 0.0,
+    context_pct     REAL DEFAULT 0.0,
+    account         TEXT DEFAULT '',
+    last_action     TEXT DEFAULT '',
     step_count      INTEGER DEFAULT 0,
     cmdline         TEXT DEFAULT ''
 );
@@ -69,7 +72,19 @@ class HistoryStore:
         self.conn = sqlite3.connect(str(self.db_path), timeout=2.0)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA_SQL)
+        self._migrate_columns()
         self._last_prune_ms = 0
+
+    def _migrate_columns(self) -> None:
+        existing = {r[1] for r in self.conn.execute("PRAGMA table_info(sessions)").fetchall()}
+        migrations = [
+            ("context_pct", "REAL DEFAULT 0.0"),
+            ("account", "TEXT DEFAULT ''"),
+            ("last_action", "TEXT DEFAULT ''"),
+        ]
+        for col, col_def in migrations:
+            if col not in existing:
+                self.conn.execute(f"ALTER TABLE sessions ADD COLUMN {col} {col_def}")
 
     def close(self) -> None:
         self.conn.close()
@@ -104,8 +119,8 @@ class HistoryStore:
                         model, effort, cwd, git_branch, status, is_daemon, parent_id,
                         started_at_ms, last_seen_ms, ended_at_ms, peak_cpu_pct, peak_mem_mb,
                         tokens_in, tokens_out, tokens_cache, tokens_total, cost_usd,
-                        step_count, cmdline
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        context_pct, account, last_action, step_count, cmdline
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(session_key) DO UPDATE SET
                         pid = excluded.pid,
                         tty = excluded.tty,
@@ -127,6 +142,9 @@ class HistoryStore:
                         tokens_cache = MAX(sessions.tokens_cache, excluded.tokens_cache),
                         tokens_total = MAX(sessions.tokens_total, excluded.tokens_total),
                         cost_usd = MAX(sessions.cost_usd, excluded.cost_usd),
+                        context_pct = excluded.context_pct,
+                        account = CASE WHEN excluded.account != '' THEN excluded.account ELSE sessions.account END,
+                        last_action = CASE WHEN excluded.last_action != '' THEN excluded.last_action ELSE sessions.last_action END,
                         step_count = MAX(sessions.step_count, excluded.step_count),
                         cmdline = excluded.cmdline
                     """,
@@ -154,6 +172,9 @@ class HistoryStore:
                         s.tokens_cache,
                         s.tokens_total,
                         s.cost_usd,
+                        s.context_pct,
+                        s.account,
+                        s.last_action,
                         s.step_count,
                         s.cmdline,
                     ),

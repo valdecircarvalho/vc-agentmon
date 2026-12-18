@@ -38,8 +38,11 @@ class AgentSession:
     tokens_out: int = 0
     tokens_cache: int = 0
     tokens_total: int = 0
+    context_pct: float = 0.0
     cost_usd: float = 0.0
     step_count: int = 0
+    account: str = ""
+    last_action: str = ""
     session_id: str = ""
     parent_id: str = ""
     prompt_preview: str = ""

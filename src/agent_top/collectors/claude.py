@@ -20,12 +20,19 @@ CLAUDE_DIR = Path.home() / ".claude"
 SESSIONS_DIR = CLAUDE_DIR / "sessions"
 PROJECTS_DIR = CLAUDE_DIR / "projects"
 
-# Cache incremental JSONL state: {path: {"offset": int, "in": int, "out": int, "cache": int, "model": str, "prompt": str}}
+# Cache incremental JSONL state: {path: {"offset": int, "in": int, "out": int, "cache": int, "ctx": int, "model": str, "prompt": str, "action": str}}
 _JSONL_CACHE: dict[Path, dict] = {}
 
 
 def _encode_cwd(cwd: str) -> str:
     return re.sub(r"[/.]", "-", cwd)
+
+
+def _context_window_for(model: str) -> int:
+    m = model.lower()
+    if "1m" in m or "opus-4-6" in m or "sonnet-4-6" in m:
+        return 1_000_000
+    return 200_000
 
 
 def _read_jsonl_incremental(cwd: str, session_id: str) -> dict:
@@ -37,13 +44,13 @@ def _read_jsonl_incremental(cwd: str, session_id: str) -> dict:
 
     state = _JSONL_CACHE.setdefault(
         jsonl_path,
-        {"offset": 0, "in": 0, "out": 0, "cache": 0, "model": "", "prompt": ""},
+        {"offset": 0, "in": 0, "out": 0, "cache": 0, "ctx": 0, "model": "", "prompt": "", "action": ""},
     )
     try:
         size = jsonl_path.stat().st_size
         if size < state["offset"]:
             state["offset"] = 0
-            state["in"] = state["out"] = state["cache"] = 0
+            state["in"] = state["out"] = state["cache"] = state["ctx"] = 0
         if size == state["offset"]:
             return state
 
@@ -58,29 +65,53 @@ def _read_jsonl_incremental(cwd: str, session_id: str) -> dict:
                 except json.JSONDecodeError:
                     continue
 
-                if not state["prompt"] and obj.get("type") == "user":
+                otype = obj.get("type")
+                if otype == "user":
                     msg = obj.get("message", {})
                     content = msg.get("content") if isinstance(msg, dict) else None
                     if isinstance(content, str) and content.strip():
-                        state["prompt"] = content.strip().splitlines()[0][:160]
+                        if not state["prompt"]:
+                            state["prompt"] = content.strip().splitlines()[0][:160]
+                        state["action"] = "user prompt"
                     elif isinstance(content, list):
                         for block in content:
-                            if isinstance(block, dict) and block.get("type") == "text":
-                                txt = block.get("text", "").strip()
-                                if txt:
-                                    state["prompt"] = txt.splitlines()[0][:160]
-                                    break
+                            if isinstance(block, dict):
+                                btype = block.get("type")
+                                if btype == "tool_result":
+                                    state["action"] = "tool result"
+                                elif btype == "text":
+                                    txt = block.get("text", "").strip()
+                                    if txt and not state["prompt"]:
+                                        state["prompt"] = txt.splitlines()[0][:160]
+                                        state["action"] = "user prompt"
+                                        break
 
                 msg = obj.get("message")
                 if isinstance(msg, dict):
                     if msg.get("model"):
                         state["model"] = str(msg["model"])
+                    content = msg.get("content")
+                    if otype == "assistant" and isinstance(content, list):
+                        for block in content:
+                            if isinstance(block, dict):
+                                btype = block.get("type")
+                                if btype == "tool_use":
+                                    state["action"] = f"tool:{block.get('name', '?')}"
+                                elif btype == "thinking":
+                                    state["action"] = "thinking"
+                                elif btype == "text":
+                                    state["action"] = "reply"
                     usage = msg.get("usage")
                     if isinstance(usage, dict):
-                        state["in"] += int(usage.get("input_tokens", 0) or 0)
-                        state["out"] += int(usage.get("output_tokens", 0) or 0)
-                        state["cache"] += int(usage.get("cache_read_input_tokens", 0) or 0)
-                        state["cache"] += int(usage.get("cache_creation_input_tokens", 0) or 0)
+                        u_in = int(usage.get("input_tokens", 0) or 0)
+                        u_out = int(usage.get("output_tokens", 0) or 0)
+                        u_cr = int(usage.get("cache_read_input_tokens", 0) or 0)
+                        u_cc = int(usage.get("cache_creation_input_tokens", 0) or 0)
+                        state["in"] += u_in
+                        state["out"] += u_out
+                        state["cache"] += u_cr + u_cc
+                        if (u_in + u_cr + u_cc) > 0:
+                            state["ctx"] = u_in + u_cr + u_cc
             state["offset"] = fh.tell()
     except OSError:
         pass
@@ -151,6 +182,9 @@ def collect_claude(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> 
         tokens_in = int(jstats.get("in", 0))
         tokens_out = int(jstats.get("out", 0))
         tokens_cache = int(jstats.get("cache", 0))
+        model_name = flag_model or str(jstats.get("model", ""))
+        ctx_tokens = int(jstats.get("ctx", 0))
+        ctx_pct = min(100.0, round((ctx_tokens / _context_window_for(model_name)) * 100.0, 1)) if ctx_tokens else 0.0
 
         sessions.append(
             AgentSession(
@@ -161,7 +195,7 @@ def collect_claude(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> 
                 tty=read_proc_tty(proc),
                 status=status,
                 name=name,
-                model=flag_model or str(jstats.get("model", "")),
+                model=model_name,
                 effort=flag_effort,
                 cwd=cwd,
                 git_branch=get_git_branch(cwd),
@@ -172,6 +206,8 @@ def collect_claude(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> 
                 tokens_out=tokens_out,
                 tokens_cache=tokens_cache,
                 tokens_total=tokens_in + tokens_out + tokens_cache,
+                context_pct=ctx_pct,
+                last_action=str(jstats.get("action", "")),
                 session_id=session_id,
                 prompt_preview=str(jstats.get("prompt", "")),
                 cmdline=" ".join(argv)[:240],

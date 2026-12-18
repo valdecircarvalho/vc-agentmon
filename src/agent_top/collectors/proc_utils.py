@@ -154,3 +154,16 @@ def read_proc_cwd(proc: psutil.Process) -> str:
             return os.readlink(f"/proc/{proc.pid}/cwd")
         except OSError:
             return ""
+
+
+def read_proc_env_var(pid: int, key: str) -> str:
+    """Read a single environment variable from /proc/<pid>/environ."""
+    prefix = f"{key}="
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+        for entry in raw.split(b"\x00"):
+            if entry.startswith(prefix.encode()):
+                return entry.decode("utf-8", errors="ignore")[len(prefix) :]
+    except OSError:
+        pass
+    return ""

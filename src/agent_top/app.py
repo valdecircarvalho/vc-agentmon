@@ -14,6 +14,7 @@ from textual.containers import Vertical
 from textual.widgets import DataTable, Footer, Header, Input, Static
 
 from agent_top.collectors import AgentCollector
+from agent_top.collectors.codex import CODEX_RATE_LIMITS
 from agent_top.db import HistoryStore
 from agent_top.models import AgentSession
 
@@ -50,17 +51,46 @@ def _fmt_uptime(sec: float) -> str:
     return f"{h // 24}d{h % 24}h"
 
 
+def _fmt_num(n: int) -> str:
+    if n <= 0:
+        return "-"
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}k"
+    return str(n)
+
+
 def _fmt_tokens(s: AgentSession) -> str:
     if s.tool == "agy" and s.step_count > 0:
-        return f"{s.step_count} steps"
-    t = s.tokens_total
-    if t <= 0:
-        return "-"
-    if t >= 1_000_000:
-        return f"{t / 1_000_000:.1f}M"
-    if t >= 1_000:
-        return f"{t / 1_000:.1f}k"
-    return str(t)
+        return f"{s.step_count} st"
+    return _fmt_num(s.tokens_total)
+
+
+def _fmt_ctx(pct: float) -> Text:
+    if pct <= 0:
+        return Text("-", style="dim")
+    style = "bold red" if pct >= 85 else ("bold yellow" if pct >= 65 else "green")
+    return Text(f"{pct:4.0f}%", style=style)
+
+
+def _fmt_tool_label(s: AgentSession) -> str:
+    if s.account and s.account != "default":
+        return f"{s.tool.upper()}:{s.account}"
+    return s.tool.upper()
+
+
+def _fmt_quota_bar() -> str:
+    parts = []
+    for acct, info in sorted(CODEX_RATE_LIMITS.items()):
+        segs = []
+        if "5h_rem" in info:
+            segs.append(f"5h:{info['5h_rem']}%")
+        if "7d_rem" in info:
+            segs.append(f"7d:{info['7d_rem']}%")
+        if segs:
+            parts.append(f"Codex[{acct}] {' '.join(segs)}")
+    return "  |  ".join(parts)
 
 
 def _fmt_spark(values: list[float]) -> str:
@@ -171,7 +201,7 @@ class AgentTopApp(App[None]):
     def on_mount(self) -> None:
         table = self.query_one("#main-table", DataTable)
         table.add_columns(
-            "TOOL", "PID", "TTY", "STATE", "NAME / TASK", "MODEL", "CWD / BRANCH", "CPU%", "MEM", "TOK/STEP", "UPTIME", "LOAD"
+            "TOOL", "PID", "TTY", "STATE", "ACTION", "NAME / TASK", "MODEL", "CWD / BRANCH", "CPU%", "MEM", "IN", "OUT", "CTX%", "UPTIME", "LOAD"
         )
         # Prime psutil cpu_percent counters before first displayed tick
         self.collector.collect()
@@ -261,12 +291,14 @@ class AgentTopApp(App[None]):
             f"| [bold]RAM:[/] {total_mem / 1024:.2f} GB  "
             f"| [bold]Load:[/] {load1:.2f} {load5:.2f}"
         )
+        quota_txt = _fmt_quota_bar()
+        quota_seg = f"  | [bold]Quota:[/] {quota_txt}" if quota_txt else ""
         line2 = (
             f"[dim]Filter:[/] {self.tool_filter.upper()}  "
             f"[dim]Sort:[/] {SORT_MODES[self.sort_idx].upper()}  "
             f"[dim]Daemons:[/] {'ON' if self.show_daemons else 'OFF'}  "
-            f"[dim]Tokens(active):[/] {total_tokens:,}  "
-            f"[dim]DB:[/] {self.store.db_path}"
+            f"[dim]Tokens(active):[/] {total_tokens:,}"
+            f"{quota_seg}"
             f"{notice}"
         )
         self.query_one("#summary-bar", Static).update(f"{line1}\n{line2}")
@@ -281,20 +313,25 @@ class AgentTopApp(App[None]):
         for s in self.visible_sessions:
             cwd_disp = _short_cwd(s.cwd)
             if s.git_branch:
-                cwd_disp = f"{cwd_disp} ({s.git_branch[:16]})"
+                cwd_disp = f"{cwd_disp} ({s.git_branch[:14]})"
             cpu_style = "bold red" if s.cpu_pct >= 50 else ("bold yellow" if s.cpu_pct >= 10 else "white")
+            in_disp = f"{s.step_count}st" if (s.tool == "agy" and s.step_count) else _fmt_num(s.tokens_in)
+            out_disp = "-" if s.tool == "agy" else _fmt_num(s.tokens_out)
 
             table.add_row(
-                Text(s.tool.upper(), style=TOOL_COLORS.get(s.tool, "white")),
+                Text(_fmt_tool_label(s), style=TOOL_COLORS.get(s.tool, "white")),
                 str(s.pid),
                 s.tty,
                 Text(s.status, style=STATE_COLORS.get(s.status, "white")),
-                s.name[:34],
-                (s.model or "-")[:18],
-                cwd_disp[:46],
+                (s.last_action or "-")[:14],
+                s.name[:28],
+                (s.model or "-")[:16],
+                cwd_disp[:38],
                 Text(f"{s.cpu_pct:5.1f}%", style=cpu_style),
                 f"{s.mem_mb:6.0f}M",
-                _fmt_tokens(s),
+                in_disp,
+                out_disp,
+                _fmt_ctx(s.context_pct),
                 _fmt_uptime(s.uptime_sec),
                 _fmt_spark(s.cpu_history),
                 key=s.session_key,
@@ -312,19 +349,20 @@ class AgentTopApp(App[None]):
         rows = self.store.get_recent_history(limit=80)
         for r in rows:
             dur = max(0.0, (r["ended_at_ms"] - r["started_at_ms"]) / 1000.0)
-            tok = r["tokens_total"]
-            tok_str = f"{tok / 1000:.1f}k" if tok >= 1000 else (str(tok) if tok else "-")
             table.add_row(
                 Text(str(r["tool"]).upper(), style=TOOL_COLORS.get(r["tool"], "white")),
                 str(r["pid"]),
                 str(r["tty"]),
                 Text("EXITED", style="red"),
-                str(r["name"])[:34],
-                (str(r["model"]) or "-")[:18],
-                _short_cwd(str(r["cwd"]))[:46],
+                str(r["last_action"] or "-")[:14],
+                str(r["name"])[:28],
+                (str(r["model"]) or "-")[:16],
+                _short_cwd(str(r["cwd"]))[:38],
                 f"{r['peak_cpu_pct']:5.1f}%",
                 f"{r['peak_mem_mb']:6.0f}M",
-                tok_str,
+                _fmt_num(int(r["tokens_in"] or 0)),
+                _fmt_num(int(r["tokens_out"] or 0)),
+                _fmt_ctx(float(r["context_pct"] or 0.0)),
                 _fmt_uptime(dur),
                 "hist",
                 key=str(r["session_key"]),
@@ -374,9 +412,12 @@ class AgentTopApp(App[None]):
             if s.tokens_total
             else f"steps={s.step_count}" if s.step_count else "-"
         )
+        acct_txt = f"  [dim]acct=[/]{s.account}" if s.account else ""
+        ctx_txt = f"  [dim]ctx=[/]{s.context_pct:.1f}%" if s.context_pct else ""
+        act_txt = f"  [dim]action=[/]{s.last_action}" if s.last_action else ""
         text = (
             f"[bold]{s.tool.upper()}[/] [cyan]{s.name}[/]  "
-            f"[dim]pid=[/]{s.pid}  [dim]sid=[/]{s.session_id or '-'}  "
+            f"[dim]pid=[/]{s.pid}  [dim]sid=[/]{s.session_id or '-'}{acct_txt}{ctx_txt}{act_txt}  "
             f"[dim]effort=[/]{s.effort or '-'}  [dim]tokens=[/]{tok_detail}\n"
             f"[dim]cwd:[/] {s.cwd}  [dim]branch:[/] {s.git_branch or '-'}\n"
             f"[dim]prompt:[/] {prompt}\n"

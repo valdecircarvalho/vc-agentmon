@@ -11,7 +11,7 @@ from pathlib import Path
 from rich.console import Console
 from rich.table import Table
 
-from agent_top.app import AgentTopApp, _fmt_tokens, _fmt_uptime, _short_cwd
+from agent_top.app import AgentTopApp, _fmt_num, _fmt_tokens, _fmt_tool_label, _fmt_uptime, _short_cwd
 from agent_top.collectors import AgentCollector
 from agent_top.db import HistoryStore
 
@@ -19,21 +19,27 @@ from agent_top.db import HistoryStore
 def _print_list(sessions: list) -> None:
     console = Console()
     table = Table(title="vcagentmon (live snapshot)", show_lines=False)
-    for col in ("TOOL", "PID", "TTY", "STATE", "NAME / TASK", "MODEL", "CWD", "CPU%", "MEM", "TOK/STEP", "UPTIME"):
+    for col in ("TOOL", "PID", "TTY", "STATE", "ACTION", "NAME / TASK", "MODEL", "CWD", "CPU%", "MEM", "IN", "OUT", "CTX%", "UPTIME"):
         table.add_column(col)
 
     for s in sorted(sessions, key=lambda x: (x.cpu_pct, x.mem_mb), reverse=True):
+        in_disp = f"{s.step_count}st" if (s.tool == "agy" and s.step_count) else _fmt_num(s.tokens_in)
+        out_disp = "-" if s.tool == "agy" else _fmt_num(s.tokens_out)
+        ctx_disp = f"{s.context_pct:.0f}%" if s.context_pct else "-"
         table.add_row(
-            s.tool.upper(),
+            _fmt_tool_label(s),
             str(s.pid),
             s.tty,
             s.status,
-            s.name[:34],
-            (s.model or "-")[:18],
+            (s.last_action or "-")[:14],
+            s.name[:28],
+            (s.model or "-")[:16],
             _short_cwd(s.cwd),
             f"{s.cpu_pct:.1f}%",
             f"{s.mem_mb:.0f}M",
-            _fmt_tokens(s),
+            in_disp,
+            out_disp,
+            ctx_disp,
             _fmt_uptime(s.uptime_sec),
         )
     console.print(table)

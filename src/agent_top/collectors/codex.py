@@ -1,7 +1,8 @@
-"""Codex CLI session collector (/proc + ~/.codex/state_5.sqlite)."""
+"""Codex CLI session collector (/proc + multi-account CODEX_HOME + rollout JSONL)."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import psutil
@@ -11,21 +12,37 @@ from agent_top.collectors.proc_utils import (
     get_git_branch,
     open_sqlite_ro,
     read_proc_cwd,
+    read_proc_env_var,
     read_proc_tty,
 )
 from agent_top.models import AgentSession
 
-CODEX_STATE_DB = Path.home() / ".codex" / "state_5.sqlite"
+DEFAULT_CODEX_HOME = Path.home() / ".codex"
+
+# Incremental rollout cache: {path: {"offset": int, "in": int, "out": int, "cache": int, "ctx_pct": float, "action": str}}
+_ROLLOUT_CACHE: dict[Path, dict] = {}
+
+# Latest rate_limits per Codex account: {account: {"5h_rem": int, "5h_reset": int, "7d_rem": int, "7d_reset": int}}
+CODEX_RATE_LIMITS: dict[str, dict] = {}
 
 
-def _load_recent_threads() -> list[dict]:
-    conn = open_sqlite_ro(CODEX_STATE_DB)
+def _account_name(codex_home: Path) -> str:
+    name = codex_home.name
+    if name == ".codex":
+        return "default"
+    if name.startswith(".codex-"):
+        return name[len(".codex-") :]
+    return name.lstrip(".") or "default"
+
+
+def _load_recent_threads(codex_home: Path) -> list[dict]:
+    conn = open_sqlite_ro(codex_home / "state_5.sqlite")
     if conn is None:
         return []
     try:
         rows = conn.execute(
             """
-            SELECT id, cwd, title, first_user_message, model, reasoning_effort,
+            SELECT id, rollout_path, cwd, title, first_user_message, model, reasoning_effort,
                    tokens_used, git_branch, created_at_ms, updated_at_ms, name
             FROM threads
             WHERE archived = 0
@@ -40,12 +57,91 @@ def _load_recent_threads() -> list[dict]:
         conn.close()
 
 
+def _parse_rollout_incremental(rollout_path_str: str, account: str) -> dict:
+    if not rollout_path_str:
+        return {}
+    rpath = Path(rollout_path_str)
+    if not rpath.exists():
+        return {}
+
+    state = _ROLLOUT_CACHE.setdefault(
+        rpath,
+        {"offset": 0, "in": 0, "out": 0, "cache": 0, "ctx_pct": 0.0, "action": ""},
+    )
+    try:
+        size = rpath.stat().st_size
+        if size < state["offset"]:
+            state["offset"] = 0
+        if size == state["offset"]:
+            return state
+
+        with rpath.open("r", encoding="utf-8", errors="ignore") as fh:
+            fh.seek(state["offset"])
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+
+                otype = obj.get("type")
+                payload = obj.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+
+                if otype == "event_msg":
+                    ptype = payload.get("type")
+                    if ptype == "token_count":
+                        info = payload.get("info")
+                        if isinstance(info, dict):
+                            tot = info.get("total_token_usage") or {}
+                            if isinstance(tot, dict):
+                                state["in"] = int(tot.get("input_tokens") or 0)
+                                state["out"] = int(tot.get("output_tokens") or 0)
+                                state["cache"] = int(tot.get("cached_input_tokens") or 0)
+                            last_u = info.get("last_token_usage") or {}
+                            ctx_win = int(info.get("model_context_window") or 0)
+                            if isinstance(last_u, dict) and ctx_win > 0:
+                                last_tot = int(last_u.get("total_tokens") or 0)
+                                if last_tot > 0:
+                                    state["ctx_pct"] = min(100.0, round((last_tot / ctx_win) * 100.0, 1))
+                        rl = payload.get("rate_limits")
+                        if isinstance(rl, dict):
+                            _update_rate_limits(account, rl)
+                    elif ptype == "user_message":
+                        state["action"] = "user prompt"
+                    elif ptype == "agent_message":
+                        state["action"] = "reply"
+                elif otype == "response_item":
+                    ptype = payload.get("type")
+                    if ptype == "function_call":
+                        state["action"] = f"tool:{payload.get('name', '?')}"
+                    elif ptype == "reasoning":
+                        state["action"] = "thinking"
+            state["offset"] = fh.tell()
+    except OSError:
+        pass
+    return state
+
+
+def _update_rate_limits(account: str, rl: dict) -> None:
+    entry = CODEX_RATE_LIMITS.setdefault(account, {})
+    for key, label in (("primary", "5h"), ("secondary", "7d")):
+        win = rl.get(key)
+        if isinstance(win, dict) and isinstance(win.get("used_percent"), (int, float)):
+            rem = max(0, min(100, 100 - int(round(win["used_percent"]))))
+            entry[f"{label}_rem"] = rem
+            if isinstance(win.get("resets_at"), (int, float)):
+                entry[f"{label}_reset"] = int(win["resets_at"])
+
+
 def collect_codex(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> list[AgentSession]:
-    threads = _load_recent_threads()
+    threads_by_home: dict[Path, list[dict]] = {}
     used_thread_ids: set[str] = set()
     sessions: list[AgentSession] = []
 
-    # Process interactive TTY sessions first so they claim their matching thread
     ordered_procs = sorted(procs, key=lambda p: (read_proc_tty(p) == "?", p.pid))
 
     for proc in ordered_procs:
@@ -57,6 +153,14 @@ def collect_codex(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> l
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
 
+        env_home = read_proc_env_var(pid, "CODEX_HOME")
+        codex_home = Path(env_home).expanduser() if env_home else DEFAULT_CODEX_HOME
+        account = _account_name(codex_home)
+
+        if codex_home not in threads_by_home:
+            threads_by_home[codex_home] = _load_recent_threads(codex_home)
+        threads = threads_by_home[codex_home]
+
         tty = read_proc_tty(proc)
         cmd_str = " ".join(argv)
         is_daemon = tty == "?" or "app-server" in cmd_str or "code-mode-host" in cmd_str
@@ -66,7 +170,6 @@ def collect_codex(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> l
 
         matched: dict | None = None
         if not is_daemon and threads:
-            # Match by cwd and closest created_at_ms to process create_time
             candidates = [
                 t for t in threads if t["id"] not in used_thread_ids and t.get("cwd") == cwd
             ]
@@ -78,6 +181,10 @@ def collect_codex(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> l
                     key=lambda t: abs(int(t.get("created_at_ms") or 0) - create_ms),
                 )
                 used_thread_ids.add(matched["id"])
+
+        rstats: dict = {}
+        if matched and matched.get("rollout_path"):
+            rstats = _parse_rollout_incremental(str(matched["rollout_path"]), account)
 
         if is_daemon:
             if "pid-update-loop" in cmd_str:
@@ -98,11 +205,14 @@ def collect_codex(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> l
             status = "BUSY" if (cpu_pct >= 2.0 or children) else "IDLE"
 
         session_id = str(matched.get("id", "")) if matched else ""
-        tokens_total = int(matched.get("tokens_used") or 0) if matched else 0
+        t_in = int(rstats.get("in") or 0)
+        t_out = int(rstats.get("out") or 0)
+        t_cache = int(rstats.get("cache") or 0)
+        tokens_total = int(matched.get("tokens_used") or 0) if matched else (t_in + t_out)
 
         sessions.append(
             AgentSession(
-                session_key=f"codex:{session_id or pid}",
+                session_key=f"codex:{account}:{session_id or pid}",
                 tool="codex",
                 pid=pid,
                 ppid=ppid,
@@ -116,7 +226,13 @@ def collect_codex(tracker: ProcessTreeTracker, procs: list[psutil.Process]) -> l
                 cpu_pct=cpu_pct,
                 mem_mb=mem_mb,
                 uptime_sec=uptime,
+                tokens_in=t_in,
+                tokens_out=t_out,
+                tokens_cache=t_cache,
                 tokens_total=tokens_total,
+                context_pct=float(rstats.get("ctx_pct") or 0.0),
+                account=account,
+                last_action=str(rstats.get("action") or ""),
                 session_id=session_id,
                 prompt_preview=str(matched.get("first_user_message") or "")[:160] if matched else "",
                 cmdline=cmd_str[:240],
