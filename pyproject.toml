@@ -13,7 +13,7 @@ dependencies = [
 ]
 
 [project.scripts]
-agent-top = "agent_top.cli:main"
+vcagentmon = "agent_top.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agent_top"]

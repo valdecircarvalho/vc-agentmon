@@ -1,4 +1,4 @@
-# vc-agentmon (`agent-top`)
+# vc-agentmon (`vcagentmon`)
 
 An `htop`/`btop`-style terminal UI (TUI) for monitoring live AI coding agent sessions on Linux — supporting **Claude Code**, **OpenAI Codex CLI**, **Antigravity CLI (`agy`)**, and **OpenCode** side-by-side, with local **SQLite history**.
 
@@ -29,7 +29,7 @@ cd vc-agentmon
 uv tool install --editable .
 ```
 
-This installs the `agent-top` command into `~/.local/bin/agent-top`.
+This installs the `vcagentmon` command into `~/.local/bin/vcagentmon`.
 
 ### Using `pipx`
 
@@ -40,11 +40,11 @@ pipx install git+https://github.com/valdecircarvalho/vc-agentmon.git
 ## Usage
 
 ```bash
-agent-top              # Start interactive TUI (default 1.5s refresh)
-agent-top -i 1.0       # Custom refresh interval (seconds)
-agent-top --list       # Print live snapshot table and exit
-agent-top --history    # Show exited sessions from SQLite history
-agent-top --json       # Dump live sessions as JSON
+vcagentmon              # Start interactive TUI (default 1.5s refresh)
+vcagentmon -i 1.0       # Custom refresh interval (seconds)
+vcagentmon --list       # Print live snapshot table and exit
+vcagentmon --history    # Show exited sessions from SQLite history
+vcagentmon --json       # Dump live sessions as JSON
 ```
 
 ## TUI Keybindings

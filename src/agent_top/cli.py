@@ -18,7 +18,7 @@ from agent_top.db import HistoryStore
 
 def _print_list(sessions: list) -> None:
     console = Console()
-    table = Table(title="agent-top (live snapshot)", show_lines=False)
+    table = Table(title="vcagentmon (live snapshot)", show_lines=False)
     for col in ("TOOL", "PID", "TTY", "STATE", "NAME / TASK", "MODEL", "CWD", "CPU%", "MEM", "TOK/STEP", "UPTIME"):
         table.add_column(col)
 

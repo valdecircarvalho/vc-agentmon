@@ -88,7 +88,7 @@ def _short_cwd(cwd: str) -> str:
 class AgentTopApp(App[None]):
     """Interactive btop/htop-style TUI for AI coding agents."""
 
-    TITLE = "agent-top"
+    TITLE = "vcagentmon"
     SUB_TITLE = "Claude · Codex · Agy · OpenCode"
 
     CSS = """
