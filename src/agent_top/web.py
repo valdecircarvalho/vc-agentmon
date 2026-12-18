@@ -18,7 +18,7 @@ from agent_top.collectors.opencode import get_opencode_totals
 from agent_top.collectors.proc_utils import open_sqlite_ro
 from agent_top.db import DEFAULT_DB_PATH, HistoryStore
 from agent_top.models import AgentSession
-from agent_top.transcript import read_recent_turns
+from agent_top.transcript import build_resume_command, read_recent_turns
 
 
 def _model_rates(model: str) -> tuple[float, float, float]:
@@ -519,7 +519,11 @@ async function openSession(encodedKey) {
   const data = await fetch(`/api/session/turns?key=${encodedKey}`).then(r => r.json());
   const s = data.session || {};
   document.getElementById('modal-title').innerHTML = `<span style="color:var(--${esc(s.tool)})">${esc((s.tool||'').toUpperCase())}</span> ${esc(s.name || s.session_key)} <span style="color:var(--muted);font-weight:400">(pid=${s.pid||0})</span>`;
-  let html = `<div class="mono" style="color:var(--muted);font-size:12px;">
+  let html = `<div style="display:flex;gap:8px;align-items:center;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:8px 12px;">
+    <code id="resume-cmd" class="mono" style="flex:1;font-size:12px;overflow-x:auto;white-space:nowrap;">${esc(data.resume_cmd || '')}</code>
+    <button class="icon-btn" id="copy-btn" onclick="copyResume()">Copy Resume</button>
+  </div>
+  <div class="mono" style="color:var(--muted);font-size:12px;">
     <b>CWD:</b> ${esc(s.cwd||'-')} &nbsp;|&nbsp; <b>Branch:</b> ${esc(s.git_branch||'-')} &nbsp;|&nbsp; <b>Model:</b> ${esc(s.model||'-')}<br>
     <b>Tokens:</b> in=${fmtNum(s.tokens_in)} out=${fmtNum(s.tokens_out)} cache=${fmtNum(s.tokens_cache)} total=${fmtNum(s.tokens_total)}<br>
     <b>Cmd:</b> ${esc(s.cmdline||'-')}
@@ -530,6 +534,22 @@ async function openSession(encodedKey) {
     html += `<div class="turn"><div class="turn-role" style="color:${col}">${esc(role)}</div>${esc(txt)}</div>`;
   }
   document.getElementById('modal-body').innerHTML = html;
+}
+function copyResume() {
+  const txt = document.getElementById('resume-cmd')?.textContent || '';
+  if (!txt) return;
+  const done = () => { const b = document.getElementById('copy-btn'); if (b) { b.textContent = 'Copied!'; setTimeout(() => b.textContent = 'Copy Resume', 1800); } };
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(txt).then(done).catch(() => fallbackCopy(txt, done));
+  } else {
+    fallbackCopy(txt, done);
+  }
+}
+function fallbackCopy(txt, cb) {
+  const ta = document.createElement('textarea');
+  ta.value = txt; ta.style.position = 'fixed'; ta.style.opacity = '0';
+  document.body.appendChild(ta); ta.select();
+  try { document.execCommand('copy'); cb(); } finally { document.body.removeChild(ta); }
 }
 function closeModal() { document.getElementById('modal-bg').classList.remove('open'); }
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
@@ -734,7 +754,8 @@ def _read_session_turns_ro(db_path: Path, session_key: str) -> dict:
             prompt_preview=d.get("prompt_preview", ""),
         )
         turns = read_recent_turns(sess, limit=24)
-        return {"session": d, "turns": turns}
+        resume_cmd = build_resume_command(d["tool"], d["session_id"], d["cwd"], d.get("account", ""))
+        return {"session": d, "turns": turns, "resume_cmd": resume_cmd}
     finally:
         conn.close()
 

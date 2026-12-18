@@ -21,7 +21,7 @@ from agent_top.collectors.codex import refresh_all_codex_quotas
 from agent_top.collectors.opencode import get_opencode_totals
 from agent_top.db import HistoryStore
 from agent_top.models import AgentSession
-from agent_top.transcript import read_recent_turns
+from agent_top.transcript import build_resume_command, read_recent_turns
 
 SPARK_CHARS = "▁▂▃▄▅▆▇█"
 
@@ -176,6 +176,7 @@ class ConversationModal(ModalScreen[None]):
         Binding("escape", "dismiss", "Close"),
         Binding("q", "dismiss", "Close"),
         Binding("v", "dismiss", "Close"),
+        Binding("c", "copy_resume", "Copy Resume"),
     ]
 
     CSS = """
@@ -222,6 +223,15 @@ class ConversationModal(ModalScreen[None]):
                     for role, text in turns
                 ]
                 yield Static("\n".join(lines))
+
+    def action_copy_resume(self) -> None:
+        cmd = build_resume_command(
+            self.session.tool, self.session.session_id, self.session.cwd, self.session.account
+        )
+        self.app.copy_to_clipboard(cmd)
+        self.query_one("#conv-header", Static).update(
+            f"[bold green]Copied:[/] {cmd}  [dim](Esc/q/v to close)[/]"
+        )
 
 
 class AgentTopApp(App[None]):
@@ -282,6 +292,7 @@ class AgentTopApp(App[None]):
         Binding("h", "toggle_history", "History"),
         Binding("w", "toggle_wait_filter", "Wait"),
         Binding("v", "view_conversation", "View"),
+        Binding("c", "copy_resume_selected", "Copy"),
         Binding("slash", "open_search", "Search"),
         Binding("space", "toggle_pause", "Pause"),
         Binding("k", "kill_selected", "Kill"),
@@ -576,6 +587,23 @@ class AgentTopApp(App[None]):
         s = self._selected_session()
         if s is not None and not self.show_history:
             self.push_screen(ConversationModal(s))
+
+    def action_copy_resume_selected(self) -> None:
+        key = self._current_row_key()
+        if not key:
+            return
+        cmd = ""
+        s = self._selected_session()
+        if s is not None:
+            cmd = build_resume_command(s.tool, s.session_id, s.cwd, s.account)
+        else:
+            row = self.store.conn.execute("SELECT tool, session_id, cwd, account FROM sessions WHERE session_key = ?", (key,)).fetchone()
+            if row:
+                cmd = build_resume_command(str(row["tool"]), str(row["session_id"]), str(row["cwd"]), str(row["account"] or ""))
+        if cmd:
+            self.copy_to_clipboard(cmd)
+            self._status_notice = f"Copied: {cmd}"
+            self._render_summary()
 
     def action_toggle_pause(self) -> None:
         self.paused = not self.paused

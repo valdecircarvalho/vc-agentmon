@@ -4,11 +4,28 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from pathlib import Path
 
 from agent_top.collectors.agy import AGY_DB
 from agent_top.collectors.proc_utils import open_sqlite_ro
 from agent_top.models import AgentSession
+
+
+def build_resume_command(tool: str, session_id: str, cwd: str, account: str = "") -> str:
+    """Build a shell-ready resume command for claude, codex, agy, or opencode."""
+    cd_part = f"cd {shlex.quote(cwd)} && " if cwd else ""
+    sid = shlex.quote(session_id) if session_id else ""
+    if tool == "claude":
+        return f"{cd_part}claude --resume {sid}" if sid else f"{cd_part}claude --continue"
+    if tool == "codex":
+        env = f"CODEX_HOME={shlex.quote(str(Path.home() / f'.codex-{account}'))} " if account and account != "default" else ""
+        return f"{cd_part}{env}codex resume {sid}" if sid else f"{cd_part}{env}codex resume"
+    if tool == "agy":
+        return f"{cd_part}agy --conversation {sid}" if sid else f"{cd_part}agy --continue"
+    if tool == "opencode":
+        return f"{cd_part}opencode -s {sid}" if sid else f"{cd_part}opencode -c"
+    return f"{cd_part}{tool}"
 
 
 def _tail_lines(path: Path, max_bytes: int = 250_000) -> list[str]:
