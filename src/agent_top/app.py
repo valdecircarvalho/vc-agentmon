@@ -14,7 +14,9 @@ from textual.containers import Vertical
 from textual.widgets import DataTable, Footer, Header, Input, Static
 
 from agent_top.collectors import AgentCollector
-from agent_top.collectors.codex import CODEX_RATE_LIMITS
+from agent_top.collectors.claude import get_claude_quota
+from agent_top.collectors.codex import refresh_all_codex_quotas
+from agent_top.collectors.opencode import get_opencode_totals
 from agent_top.db import HistoryStore
 from agent_top.models import AgentSession
 
@@ -80,17 +82,59 @@ def _fmt_tool_label(s: AgentSession) -> str:
     return s.tool.upper()
 
 
-def _fmt_quota_bar() -> str:
-    parts = []
-    for acct, info in sorted(CODEX_RATE_LIMITS.items()):
+def _fmt_reset(ts: int | None) -> str:
+    if not ts:
+        return ""
+    sec = max(0, int(ts - time.time()))
+    h, rem = divmod(sec, 3600)
+    m = rem // 60
+    return f"({h}h{m:02d}m)" if h else f"({m}m)"
+
+
+def _quota_bar_str(rem: int, width: int = 8) -> str:
+    filled = max(0, min(width, round(width * rem / 100)))
+    color = "red" if rem < 20 else ("yellow" if rem < 50 else "green")
+    return f"[{color}]{'▰' * filled}{'▱' * (width - filled)} {rem}%[/]"
+
+
+def _format_quota_panel(sessions: list[AgentSession]) -> str:
+    lines: list[str] = []
+
+    # Line 1: Claude + Codex accounts
+    row1: list[str] = []
+    c_q = get_claude_quota()
+    if c_q:
         segs = []
-        if "5h_rem" in info:
-            segs.append(f"5h:{info['5h_rem']}%")
-        if "7d_rem" in info:
-            segs.append(f"7d:{info['7d_rem']}%")
+        for w in ("5h", "7d"):
+            if f"{w}_rem" in c_q:
+                segs.append(f"{w} {_quota_bar_str(int(c_q[f'{w}_rem']))}{_fmt_reset(c_q.get(f'{w}_reset'))}")
+        row1.append(f"[{TOOL_COLORS['claude']}]Claude[/] " + " ".join(segs))
+    else:
+        row1.append(f"[{TOOL_COLORS['claude']}]Claude[/] [dim]aguardando turno statusline[/]")
+
+    codex_q = refresh_all_codex_quotas()
+    for acct, info in sorted(codex_q.items()):
+        segs = []
+        for w in ("5h", "7d"):
+            if f"{w}_rem" in info:
+                segs.append(f"{w} {_quota_bar_str(int(info[f'{w}_rem']))}{_fmt_reset(info.get(f'{w}_reset'))}")
         if segs:
-            parts.append(f"Codex[{acct}] {' '.join(segs)}")
-    return "  |  ".join(parts)
+            row1.append(f"[{TOOL_COLORS['codex']}]Codex[{acct}][/] " + " ".join(segs))
+
+    lines.append("  |  ".join(row1))
+
+    # Line 2: Agy + OpenCode
+    agy_steps = sum(s.step_count for s in sessions if s.tool == "agy")
+    agy_cnt = sum(1 for s in sessions if s.tool == "agy")
+    oc = get_opencode_totals()
+    oc_cost = float(oc.get("cost") or 0.0)
+    oc_tok = _fmt_num(int(oc.get("tokens") or 0))
+    row2 = [
+        f"[{TOOL_COLORS['agy']}]Agy[/] [dim]{agy_cnt} sessões · {agy_steps} steps (sem cota local)[/]",
+        f"[{TOOL_COLORS['opencode']}]OpenCode[/] [dim]hist: {oc.get('cnt', 0)} sessões · {oc_tok} tok · ${oc_cost:.2f}[/]",
+    ]
+    lines.append("  |  ".join(row2))
+    return "\n".join(lines)
 
 
 def _fmt_spark(values: list[float]) -> str:
@@ -143,8 +187,14 @@ class AgentTopApp(App[None]):
     #main-table {
         height: 1fr;
     }
+    #quota-bar {
+        height: 3;
+        padding: 0 1;
+        background: #11161d;
+        border-top: solid #30363d;
+    }
     #detail-pane {
-        height: 10;
+        height: 6;
         padding: 0 1;
         background: #161b22;
         border-top: solid #30363d;
@@ -195,6 +245,7 @@ class AgentTopApp(App[None]):
             yield Static(id="summary-bar")
             yield Input(placeholder="Filter by name, model, cwd, branch, pid... (Esc to clear)", id="search-input")
             yield DataTable(id="main-table", cursor_type="row", zebra_stripes=True)
+            yield Static(id="quota-bar")
             yield Static(id="detail-pane")
         yield Footer()
 
@@ -260,7 +311,11 @@ class AgentTopApp(App[None]):
             self._render_history_table()
         else:
             self._render_live_table()
+        self._render_quota()
         self._render_detail()
+
+    def _render_quota(self) -> None:
+        self.query_one("#quota-bar", Static).update(_format_quota_panel(self.sessions))
 
     def _render_summary(self) -> None:
         counts = {"claude": 0, "codex": 0, "agy": 0, "opencode": 0}
@@ -291,14 +346,11 @@ class AgentTopApp(App[None]):
             f"| [bold]RAM:[/] {total_mem / 1024:.2f} GB  "
             f"| [bold]Load:[/] {load1:.2f} {load5:.2f}"
         )
-        quota_txt = _fmt_quota_bar()
-        quota_seg = f"  | [bold]Quota:[/] {quota_txt}" if quota_txt else ""
         line2 = (
             f"[dim]Filter:[/] {self.tool_filter.upper()}  "
             f"[dim]Sort:[/] {SORT_MODES[self.sort_idx].upper()}  "
             f"[dim]Daemons:[/] {'ON' if self.show_daemons else 'OFF'}  "
             f"[dim]Tokens(active):[/] {total_tokens:,}"
-            f"{quota_seg}"
             f"{notice}"
         )
         self.query_one("#summary-bar", Static).update(f"{line1}\n{line2}")

@@ -20,6 +20,28 @@ from agent_top.models import AgentSession
 OPENCODE_DB = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "opencode" / "opencode.db"
 
 
+def get_opencode_totals() -> dict[str, float | int]:
+    """Return total cost and tokens from OpenCode session_v2."""
+    conn = open_sqlite_ro(OPENCODE_DB)
+    if conn is None:
+        return {}
+    try:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt,
+                   COALESCE(SUM(cost), 0.0) AS cost,
+                   COALESCE(SUM(tokens_input + tokens_output), 0) AS tokens
+            FROM session_v2
+            WHERE time_archived IS NULL
+            """
+        ).fetchone()
+        return dict(row) if row else {}
+    except Exception:
+        return {}
+    finally:
+        conn.close()
+
+
 def _load_active_sessions() -> list[dict]:
     conn = open_sqlite_ro(OPENCODE_DB)
     if conn is None:

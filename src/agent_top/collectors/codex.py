@@ -24,6 +24,34 @@ _ROLLOUT_CACHE: dict[Path, dict] = {}
 
 # Latest rate_limits per Codex account: {account: {"5h_rem": int, "5h_reset": int, "7d_rem": int, "7d_reset": int}}
 CODEX_RATE_LIMITS: dict[str, dict] = {}
+_QUOTA_SCAN_CACHE: dict[Path, float] = {}
+
+
+def refresh_all_codex_quotas() -> dict[str, dict]:
+    """Scan all ~/.codex* homes' latest rollout file for rate_limits."""
+    for home_dir in sorted(Path.home().glob(".codex*")):
+        if not home_dir.is_dir():
+            continue
+        sess_dir = home_dir / "sessions"
+        if not sess_dir.is_dir():
+            continue
+        account = _account_name(home_dir)
+        try:
+            rollouts = sorted(sess_dir.rglob("rollout-*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+        except OSError:
+            continue
+        if not rollouts:
+            continue
+        newest = rollouts[0]
+        try:
+            mtime = newest.stat().st_mtime
+        except OSError:
+            continue
+        if _QUOTA_SCAN_CACHE.get(newest) == mtime and account in CODEX_RATE_LIMITS:
+            continue
+        _QUOTA_SCAN_CACHE[newest] = mtime
+        _parse_rollout_incremental(str(newest), account)
+    return CODEX_RATE_LIMITS
 
 
 def _account_name(codex_home: Path) -> str:

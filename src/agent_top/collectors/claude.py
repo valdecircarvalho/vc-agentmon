@@ -19,6 +19,40 @@ from agent_top.models import AgentSession
 CLAUDE_DIR = Path.home() / ".claude"
 SESSIONS_DIR = CLAUDE_DIR / "sessions"
 PROJECTS_DIR = CLAUDE_DIR / "projects"
+CLAUDE_QUOTA_FILE = Path.home() / ".cache" / "vcagentmon" / "claude-quota.txt"
+
+
+def get_claude_quota() -> dict[str, dict]:
+    """Read cached Claude rate_limits written by ~/.claude/statusline.sh."""
+    if not CLAUDE_QUOTA_FILE.exists():
+        return {}
+    try:
+        raw = CLAUDE_QUOTA_FILE.read_text(encoding="utf-8", errors="ignore").strip()
+        if not raw or "\t" not in raw:
+            return {}
+        _, limits_str = raw.split("\t", 1)
+        out: dict[str, dict] = {}
+        for item in limits_str.split():
+            parts = item.split("|")
+            if len(parts) < 2:
+                continue
+            key = parts[0].lower()
+            try:
+                used = float(parts[1])
+            except ValueError:
+                continue
+            rem = max(0, min(100, 100 - int(round(used))))
+            label = "5h" if ("five" in key or "5h" in key) else ("7d" if ("seven" in key or "7d" in key or "week" in key) else key)
+            out[f"{label}_rem"] = rem
+            if len(parts) >= 3 and parts[2]:
+                try:
+                    out[f"{label}_reset"] = int(float(parts[2]))
+                except ValueError:
+                    pass
+        # Normalize into flat dict like {"5h_rem": 88, "5h_reset": ..., "7d_rem": ...}
+        return out
+    except OSError:
+        return {}
 
 # Cache incremental JSONL state: {path: {"offset": int, "in": int, "out": int, "cache": int, "ctx": int, "model": str, "prompt": str, "action": str}}
 _JSONL_CACHE: dict[Path, dict] = {}
