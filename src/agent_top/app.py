@@ -306,6 +306,7 @@ class AgentTopApp(App[None]):
         self.store = HistoryStore(db_path) if db_path else HistoryStore()
         self.sessions: list[AgentSession] = []
         self.visible_sessions: list[AgentSession] = []
+        self._row_to_session: dict[str, AgentSession] = {}
         self.tool_filter: str = "all"
         self.sort_idx: int = 0
         self.show_daemons: bool = True
@@ -442,9 +443,19 @@ class AgentTopApp(App[None]):
         selected_key = self._current_row_key()
 
         self.visible_sessions = self._filtered_sorted()
+        self._row_to_session.clear()
         table.clear()
 
-        for s in self.visible_sessions:
+        seen_keys: set[str] = set()
+        ordered_keys: list[str] = []
+        for idx, s in enumerate(self.visible_sessions):
+            row_key = s.session_key
+            if row_key in seen_keys:
+                row_key = f"{s.session_key}:{s.pid}:{idx}"
+            seen_keys.add(row_key)
+            ordered_keys.append(row_key)
+            self._row_to_session[row_key] = s
+
             cwd_disp = _short_cwd(s.cwd)
             if s.git_branch:
                 cwd_disp = f"{cwd_disp} ({s.git_branch[:14]})"
@@ -464,21 +475,27 @@ class AgentTopApp(App[None]):
                 out_disp,
                 _fmt_ctx(s.context_pct),
                 _fmt_uptime(s.uptime_sec),
-                key=s.session_key,
+                key=row_key,
             )
 
-        if selected_key and self.visible_sessions:
-            for idx, s in enumerate(self.visible_sessions):
-                if s.session_key == selected_key:
+        if selected_key and ordered_keys:
+            for idx, rk in enumerate(ordered_keys):
+                if rk == selected_key:
                     table.move_cursor(row=idx)
                     break
 
     def _render_history_table(self) -> None:
         table = self.query_one("#main-table", DataTable)
+        self._row_to_session.clear()
         table.clear()
         rows = self.store.get_recent_history(limit=80)
-        for r in rows:
+        seen_keys: set[str] = set()
+        for idx, r in enumerate(rows):
             dur = max(0.0, (r["ended_at_ms"] - r["started_at_ms"]) / 1000.0)
+            rk = str(r["session_key"])
+            if rk in seen_keys:
+                rk = f"{rk}:{idx}"
+            seen_keys.add(rk)
             table.add_row(
                 Text(str(r["tool"]).upper(), style=TOOL_COLORS.get(r["tool"], "white")),
                 str(r["pid"]),
@@ -492,7 +509,7 @@ class AgentTopApp(App[None]):
                 _fmt_num(int(r["tokens_out"] or 0)),
                 _fmt_ctx(float(r["context_pct"] or 0.0)),
                 _fmt_uptime(dur),
-                key=str(r["session_key"]),
+                key=rk,
             )
 
     def _current_row_key(self) -> str | None:
@@ -509,10 +526,7 @@ class AgentTopApp(App[None]):
         key = self._current_row_key()
         if not key:
             return None
-        for s in self.visible_sessions:
-            if s.session_key == key:
-                return s
-        return None
+        return self._row_to_session.get(key)
 
     def _render_detail(self) -> None:
         pane = self.query_one("#detail-pane", Static)
