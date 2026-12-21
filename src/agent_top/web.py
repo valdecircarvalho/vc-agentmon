@@ -129,11 +129,12 @@ INDEX_HTML = """<!doctype html>
   .hm-grid { display: grid; grid-template-columns: 30px repeat(24, 1fr); gap: 3px; align-items: center; }
   .hm-day { font-size: 11px; color: var(--muted); text-align: right; padding-right: 6px; }
   .hm-cell { aspect-ratio: 1; border-radius: 4px; background: var(--hover); border: 1px solid rgba(15,23,42,0.03); }
-  .hm-month-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 5px; margin-top: 6px; }
-  .hm-day-box { border-radius: 6px; padding: 6px 4px; text-align: center; font-size: 11px; border: 1px solid var(--border); background: var(--hover); }
-  .hm-day-box b { display: block; font-size: 12px; }
-  .hm-day-box span { font-size: 10px; opacity: 0.85; }
-  .hm-legend { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); margin-top: 6px; }
+  .gh-cal { display: inline-grid; grid-template-columns: 28px 1fr; gap: 4px 6px; align-items: start; }
+  .gh-months { display: grid; grid-auto-flow: column; gap: 3px; font-size: 10px; color: var(--muted); height: 14px; }
+  .gh-days { display: grid; grid-template-rows: repeat(7, 12px); gap: 3px; font-size: 10px; color: var(--muted); line-height: 12px; }
+  .gh-grid { display: grid; grid-template-rows: repeat(7, 12px); grid-auto-flow: column; gap: 3px; }
+  .gh-sq { width: 12px; height: 12px; border-radius: 2px; background: var(--hover); border: 1px solid rgba(27,31,35,0.06); }
+  .hm-legend { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); margin-top: 8px; }
   .hm-dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
 
   .gauges-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 12px; }
@@ -202,8 +203,8 @@ INDEX_HTML = """<!doctype html>
         <div class="card">
           <div class="card-title">Activity Heatmap <span>Sessions by day &amp; hour (local)</span></div>
           <div id="heatmap-box" class="hm-wrap"></div>
-          <div class="card-title" style="margin-top:16px;">Monthly Activity <span>Last 35 days (sessions per day)</span></div>
-          <div id="month-heatmap-box"></div>
+          <div class="card-title" style="margin-top:16px;">Contributions (Last 6 Months) <span>Sessions per day</span></div>
+          <div id="month-heatmap-box" style="overflow-x:auto;"></div>
         </div>
         <div class="card">
           <div class="card-title">Quotas &amp; Cache Gauges <span>Remaining windows</span></div>
@@ -431,15 +432,29 @@ function renderOverview(an, q) {
   hmHtml += `<div class="hm-legend"><span>Less</span><i class="hm-dot" style="background:var(--hover)"></i><i class="hm-dot" style="background:#bbf7d0"></i><i class="hm-dot" style="background:#86efac"></i><i class="hm-dot" style="background:#22c55e"></i><i class="hm-dot" style="background:#15803d"></i><span>More</span></div>`;
   document.getElementById('heatmap-box').innerHTML = hmHtml;
 
-  // 1b. Monthly Calendar Heatmap (last 35 days)
-  const mDays = an.heatmap_month || [];
-  const mMax = Math.max(1, ...mDays.map(x => x.cnt));
-  document.getElementById('month-heatmap-box').innerHTML = `<div class="hm-month-grid">` + mDays.map(d => {
-    const r = d.cnt / mMax;
-    const bg = d.cnt === 0 ? 'var(--hover)' : (r < 0.25 ? '#bbf7d0' : (r < 0.5 ? '#86efac' : (r < 0.75 ? '#22c55e' : '#15803d')));
-    const fg = r >= 0.5 ? '#ffffff' : 'var(--text)';
-    return `<div class="hm-day-box" title="${d.date} — ${d.cnt} sessions · ${fmtNum(d.tokens)} tok" style="background:${bg};color:${fg}"><b>${d.day}</b><span>${d.cnt || '-'}</span></div>`;
-  }).join('') + `</div>`;
+  // 1b. GitHub-style Contributions Graph (26 weeks x 7 days)
+  const weeks = an.heatmap_weeks || [];
+  const mMax = Math.max(1, ...weeks.flatMap(w => w.days.map(d => d.cnt)));
+  const ghColor = cnt => {
+    if (!cnt) return 'var(--hover)';
+    const r = cnt / mMax;
+    if (r < 0.25) return '#9be9a8';
+    if (r < 0.50) return '#40c463';
+    if (r < 0.75) return '#30a14e';
+    return '#216e39';
+  };
+  const monthCols = weeks.map(w => `<div style="width:12px;overflow:visible;white-space:nowrap;">${esc(w.month || '')}</div>`).join('');
+  const squares = weeks.flatMap(w => w.days.map(d =>
+    `<div class="gh-sq" title="${d.date}: ${d.cnt} sessions · ${fmtNum(d.tokens)} tok" style="background:${ghColor(d.cnt)}"></div>`
+  )).join('');
+  document.getElementById('month-heatmap-box').innerHTML = `
+    <div class="gh-cal">
+      <div></div>
+      <div class="gh-months">${monthCols}</div>
+      <div class="gh-days"><span></span><span>Mon</span><span></span><span>Wed</span><span></span><span>Fri</span><span></span></div>
+      <div class="gh-grid">${squares}</div>
+    </div>
+    <div class="hm-legend"><span>Less</span><i class="hm-dot" style="background:var(--hover)"></i><i class="hm-dot" style="background:#9be9a8"></i><i class="hm-dot" style="background:#40c463"></i><i class="hm-dot" style="background:#30a14e"></i><i class="hm-dot" style="background:#216e39"></i><span>More</span></div>`;
 
   // 2. Semi-circle Gauges
   const sum = an.summary || {};
@@ -729,12 +744,27 @@ def _read_analytics_ro(db_path: Path) -> dict:
 
         from datetime import timedelta
         today = datetime.now().date()
-        heatmap_month = []
-        for offset in range(34, -1, -1):
-            d = today - timedelta(days=offset)
-            dkey = d.strftime("%Y-%m-%d")
-            info = day_map.get(dkey, {"cnt": 0, "tokens": 0})
-            heatmap_month.append({"date": dkey, "day": d.strftime("%d/%m"), "cnt": info["cnt"], "tokens": info["tokens"]})
+        # Align to Sunday-start 26 weeks (GitHub contributions graph)
+        days_since_sun = (today.weekday() + 1) % 7
+        end_sat = today + timedelta(days=(6 - days_since_sun))
+        start_sun = end_sat - timedelta(weeks=26) + timedelta(days=1)
+        heatmap_weeks = []
+        last_month = ""
+        cur = start_sun
+        while cur <= end_sat:
+            w_days = []
+            month_lbl = ""
+            for i in range(7):
+                d = cur + timedelta(days=i)
+                m = d.strftime("%b")
+                if i == 0 and m != last_month:
+                    month_lbl = m
+                    last_month = m
+                dkey = d.strftime("%Y-%m-%d")
+                info = day_map.get(dkey, {"cnt": 0, "tokens": 0})
+                w_days.append({"date": dkey, "cnt": info["cnt"], "tokens": info["tokens"]})
+            heatmap_weeks.append({"month": month_lbl, "days": w_days})
+            cur += timedelta(days=7)
 
         by_project = sorted(proj_map.values(), key=lambda x: (x["tokens"], x["cnt"]), reverse=True)[:12]
 
@@ -798,7 +828,7 @@ def _read_analytics_ro(db_path: Path) -> dict:
             "by_model": by_model,
             "timeline": timeline,
             "heatmap_7x24": heatmap_7x24,
-            "heatmap_month": heatmap_month,
+            "heatmap_weeks": heatmap_weeks,
         }
         _ANALYTICS_CACHE = (now, res)
         return res
