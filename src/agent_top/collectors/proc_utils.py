@@ -33,8 +33,9 @@ def open_sqlite_ro(path: Path) -> sqlite3.Connection | None:
     if not path.exists():
         return None
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.2)
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 2000;")
         return conn
     except sqlite3.Error:
         return None

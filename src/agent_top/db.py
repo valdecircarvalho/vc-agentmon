@@ -69,8 +69,9 @@ class HistoryStore:
     def __init__(self, db_path: Path = DEFAULT_DB_PATH) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.db_path), timeout=2.0)
+        self.conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA busy_timeout = 10000;")
         self.conn.executescript(SCHEMA_SQL)
         self._migrate_columns()
         self._last_prune_ms = 0

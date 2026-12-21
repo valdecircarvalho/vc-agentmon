@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import signal
+import sqlite3
 import threading
 import time
 from datetime import datetime
@@ -945,7 +946,10 @@ def run_web_server(
         try:
             while not stop_event.is_set():
                 sessions = collector.collect()
-                store.record_snapshot(sessions, sample_metrics=True)
+                try:
+                    store.record_snapshot(sessions, sample_metrics=True)
+                except sqlite3.OperationalError:
+                    pass
                 stop_event.wait(collect_interval or 10.0)
         finally:
             store.close()

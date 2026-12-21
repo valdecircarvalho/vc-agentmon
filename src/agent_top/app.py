@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import signal
+import sqlite3
 import time
 from datetime import datetime
 from pathlib import Path
@@ -347,8 +348,11 @@ class AgentTopApp(App[None]):
     def refresh_data(self) -> None:
         self._tick_count += 1
         self.sessions = self.collector.collect()
-        # Sample metrics to SQLite every 4th tick (~6s) to keep DB lean, always upsert sessions
-        self.store.record_snapshot(self.sessions, sample_metrics=(self._tick_count % 4 == 1))
+        # Sample metrics to SQLite every 4th tick (~10s), resilient to transient locks
+        try:
+            self.store.record_snapshot(self.sessions, sample_metrics=(self._tick_count % 4 == 1))
+        except sqlite3.OperationalError:
+            pass
         self._render_all()
 
     def _filtered_sorted(self) -> list[AgentSession]:
@@ -611,9 +615,12 @@ class AgentTopApp(App[None]):
         if s is not None:
             cmd = build_resume_command(s.tool, s.session_id, s.cwd, s.account)
         else:
-            row = self.store.conn.execute("SELECT tool, session_id, cwd, account FROM sessions WHERE session_key = ?", (key,)).fetchone()
-            if row:
-                cmd = build_resume_command(str(row["tool"]), str(row["session_id"]), str(row["cwd"]), str(row["account"] or ""))
+            try:
+                row = self.store.conn.execute("SELECT tool, session_id, cwd, account FROM sessions WHERE session_key = ?", (key,)).fetchone()
+                if row:
+                    cmd = build_resume_command(str(row["tool"]), str(row["session_id"]), str(row["cwd"]), str(row["account"] or ""))
+            except sqlite3.Error:
+                pass
         if cmd:
             self.copy_to_clipboard(cmd)
             self._status_notice = f"Copied: {cmd}"
