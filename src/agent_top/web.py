@@ -129,6 +129,10 @@ INDEX_HTML = """<!doctype html>
   .hm-grid { display: grid; grid-template-columns: 30px repeat(24, 1fr); gap: 3px; align-items: center; }
   .hm-day { font-size: 11px; color: var(--muted); text-align: right; padding-right: 6px; }
   .hm-cell { aspect-ratio: 1; border-radius: 4px; background: var(--hover); border: 1px solid rgba(15,23,42,0.03); }
+  .hm-month-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 5px; margin-top: 6px; }
+  .hm-day-box { border-radius: 6px; padding: 6px 4px; text-align: center; font-size: 11px; border: 1px solid var(--border); background: var(--hover); }
+  .hm-day-box b { display: block; font-size: 12px; }
+  .hm-day-box span { font-size: 10px; opacity: 0.85; }
   .hm-legend { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); margin-top: 6px; }
   .hm-dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
 
@@ -198,6 +202,8 @@ INDEX_HTML = """<!doctype html>
         <div class="card">
           <div class="card-title">Activity Heatmap <span>Sessions by day &amp; hour (local)</span></div>
           <div id="heatmap-box" class="hm-wrap"></div>
+          <div class="card-title" style="margin-top:16px;">Monthly Activity <span>Last 35 days (sessions per day)</span></div>
+          <div id="month-heatmap-box"></div>
         </div>
         <div class="card">
           <div class="card-title">Quotas &amp; Cache Gauges <span>Remaining windows</span></div>
@@ -230,16 +236,21 @@ INDEX_HTML = """<!doctype html>
 
     <!-- VIEW: LIVE FLEET / HISTORY -->
     <div id="view-table" class="view">
-      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
         <button class="icon-btn active" onclick="setTool('all', this)">All</button>
         <button class="icon-btn" onclick="setTool('claude', this)">Claude</button>
         <button class="icon-btn" onclick="setTool('codex', this)">Codex</button>
         <button class="icon-btn" onclick="setTool('agy', this)">Agy</button>
         <button class="icon-btn" onclick="setTool('opencode', this)">OpenCode</button>
+        <div id="hist-controls" style="display:none;margin-left:auto;gap:8px;align-items:center;">
+          <span id="hist-showing" class="num" style="color:var(--muted);font-size:12px;"></span>
+          <button class="icon-btn" onclick="loadMoreHistory(500)">+500</button>
+          <button class="icon-btn" onclick="loadMoreHistory(5000)">Show All</button>
+        </div>
       </div>
       <div class="card" style="padding:0;overflow-x:auto;">
         <table>
-          <thead><tr><th>Runtime</th><th>Status</th><th>Action</th><th>Task / Session</th><th>Prompt</th><th>Model</th><th>Project</th><th>In</th><th>Out</th><th>Ctx%</th><th>Est $</th><th>Uptime</th></tr></thead>
+          <thead><tr id="table-head"><th>Runtime</th><th>Status</th><th>Action</th><th>Task / Session</th><th>Prompt</th><th>Model</th><th>Project</th><th>In</th><th>Out</th><th>Ctx%</th><th>Est $</th><th>Uptime</th></tr></thead>
           <tbody id="tbody" class="num"></tbody>
         </table>
       </div>
@@ -268,12 +279,25 @@ INDEX_HTML = """<!doctype html>
 </div>
 
 <script>
-let activeTab = 'overview', toolFilter = 'all', onlyWait = false;
+let activeTab = 'overview', toolFilter = 'all', onlyWait = false, histLimit = 300, histTotal = 0;
 let liveRows = [], histRows = [], lastAn = {}, lastQ = {};
 let timelineChart = null, modelChart = null;
 
 function esc(s) { return String(s||'').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 function fmtNum(n) { if (!n) return '-'; if (n >= 1e9) return (n/1e9).toFixed(2)+'B'; if (n >= 1e6) return (n/1e6).toFixed(1)+'M'; if (n >= 1e3) return (n/1e3).toFixed(1)+'k'; return String(n); }
+function fmtDateTime(ms) {
+  if (!ms) return '-';
+  const d = new Date(ms);
+  return d.toLocaleDateString([], {day:'2-digit', month:'2-digit'}) + ' ' + d.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', hour12:false});
+}
+function loadMoreHistory(step) {
+  histLimit = step >= 5000 ? 10000 : histLimit + step;
+  fetch(`/api/history?limit=${histLimit}`).then(r => r.json()).then(res => {
+    histRows = res.sessions || [];
+    histTotal = res.total || histRows.length;
+    renderTable();
+  });
+}
 function fmtDur(ms) {
   let s = Math.max(0, Math.floor(ms/1000));
   if (s < 60) return s+'s'; if (s < 3600) return Math.floor(s/60)+'m'+(s%60).toString().padStart(2,'0')+'s';
@@ -323,17 +347,26 @@ function semiGaugeSvg(pct, color) {
 function renderSidebarQuotas(q) {
   const el = document.getElementById('side-quotas');
   let html = '';
+  const renderWin = (label, rem, resetTs) => `
+    <div style="margin-top:6px;">
+      <div class="sq-title" style="margin-bottom:3px;"><span>${label}</span><span class="num">${rem}%</span></div>
+      <div class="bar-bg"><div class="bar-fg" style="width:${rem}%;background:${barColor(rem)}"></div></div>
+      <div style="font-size:10px;color:var(--muted);margin-top:2px;">${fmtReset(resetTs)}</div>
+    </div>`;
+
   const c = q.claude || {};
-  if (c['5h_rem'] !== undefined) {
-    html += `<div class="sq-card"><div class="sq-title"><span>Claude 5h</span><span class="num">${c['5h_rem']}%</span></div>
-      <div class="bar-bg"><div class="bar-fg" style="width:${c['5h_rem']}%;background:${barColor(c['5h_rem'])}"></div></div>
-      <div style="font-size:10px;color:var(--muted);margin-top:4px;">${fmtReset(c['5h_reset'])}</div></div>`;
+  if (c['5h_rem'] !== undefined || c['7d_rem'] !== undefined) {
+    html += `<div class="sq-card"><div class="sq-title" style="margin-bottom:2px;color:var(--claude)"><span>Claude</span></div>`
+      + (c['5h_rem'] !== undefined ? renderWin('5h', c['5h_rem'], c['5h_reset']) : '')
+      + (c['7d_rem'] !== undefined ? renderWin('7d', c['7d_rem'], c['7d_reset']) : '')
+      + `</div>`;
   }
   for (const [acct, info] of Object.entries(q.codex || {})) {
-    if (info['5h_rem'] !== undefined) {
-      html += `<div class="sq-card"><div class="sq-title"><span>Codex [${esc(acct)}] 5h</span><span class="num">${info['5h_rem']}%</span></div>
-        <div class="bar-bg"><div class="bar-fg" style="width:${info['5h_rem']}%;background:${barColor(info['5h_rem'])}"></div></div>
-        <div style="font-size:10px;color:var(--muted);margin-top:4px;">${fmtReset(info['5h_reset'])}</div></div>`;
+    if (info['5h_rem'] !== undefined || info['7d_rem'] !== undefined) {
+      html += `<div class="sq-card"><div class="sq-title" style="margin-bottom:2px;color:var(--codex)"><span>Codex [${esc(acct)}]</span></div>`
+        + (info['5h_rem'] !== undefined ? renderWin('5h', info['5h_rem'], info['5h_reset']) : '')
+        + (info['7d_rem'] !== undefined ? renderWin('7d', info['7d_rem'], info['7d_reset']) : '')
+        + `</div>`;
     }
   }
   el.innerHTML = html;
@@ -395,6 +428,16 @@ function renderOverview(an, q) {
   }
   hmHtml += `<div class="hm-legend"><span>Less</span><i class="hm-dot" style="background:var(--hover)"></i><i class="hm-dot" style="background:#bbf7d0"></i><i class="hm-dot" style="background:#86efac"></i><i class="hm-dot" style="background:#22c55e"></i><i class="hm-dot" style="background:#15803d"></i><span>More</span></div>`;
   document.getElementById('heatmap-box').innerHTML = hmHtml;
+
+  // 1b. Monthly Calendar Heatmap (last 35 days)
+  const mDays = an.heatmap_month || [];
+  const mMax = Math.max(1, ...mDays.map(x => x.cnt));
+  document.getElementById('month-heatmap-box').innerHTML = `<div class="hm-month-grid">` + mDays.map(d => {
+    const r = d.cnt / mMax;
+    const bg = d.cnt === 0 ? 'var(--hover)' : (r < 0.25 ? '#bbf7d0' : (r < 0.5 ? '#86efac' : (r < 0.75 ? '#22c55e' : '#15803d')));
+    const fg = r >= 0.5 ? '#ffffff' : 'var(--text)';
+    return `<div class="hm-day-box" title="${d.date} — ${d.cnt} sessions · ${fmtNum(d.tokens)} tok" style="background:${bg};color:${fg}"><b>${d.day}</b><span>${d.cnt || '-'}</span></div>`;
+  }).join('') + `</div>`;
 
   // 2. Semi-circle Gauges
   const sum = an.summary || {};
@@ -467,6 +510,15 @@ function renderOverview(an, q) {
 
 function renderTable() {
   const showHist = (activeTab === 'history');
+  const hc = document.getElementById('hist-controls');
+  if (hc) hc.style.display = showHist ? 'flex' : 'none';
+  if (showHist) {
+    document.getElementById('hist-showing').textContent = `Showing ${histRows.length} of ${histTotal}`;
+  }
+  document.getElementById('table-head').innerHTML = showHist
+    ? `<th>Runtime</th><th>Started</th><th>Status</th><th>Action</th><th>Task / Session</th><th>Prompt</th><th>Model</th><th>Project</th><th>In</th><th>Out</th><th>Ctx%</th><th>Est $</th><th>Uptime</th>`
+    : `<th>Runtime</th><th>Status</th><th>Action</th><th>Task / Session</th><th>Prompt</th><th>Model</th><th>Project</th><th>In</th><th>Out</th><th>Ctx%</th><th>Est $</th><th>Uptime</th>`;
+
   const q = document.getElementById('search').value.toLowerCase();
   const rows = (showHist ? histRows : liveRows).filter(r => {
     if (toolFilter !== 'all' && r.tool !== toolFilter) return false;
@@ -481,8 +533,10 @@ function renderTable() {
     const inVal = (r.tool === 'agy' && r.step_count) ? `${r.step_count}st` : fmtNum(r.tokens_in);
     const outVal = r.tool === 'agy' ? '-' : fmtNum(r.tokens_out);
     const ctxVal = r.context_pct ? `${Math.round(r.context_pct)}%` : '-';
+    const dtCol = showHist ? `<td style="color:var(--muted)">${fmtDateTime(r.started_at_ms || r.last_seen_ms)}</td>` : '';
     return `<tr onclick="openSession('${encodeURIComponent(r.session_key)}')">
       <td style="font-weight:600;color:var(--${esc(r.tool)})">${esc(toolLbl)}</td>
+      ${dtCol}
       <td><span class="status-dot"><i style="background:${statusColor(r.status)}"></i>${esc(r.status)}</span></td>
       <td style="color:var(--muted)">${esc(r.last_action || '-')}</td>
       <td class="truncate" style="font-weight:500" title="${esc(r.name)}">${esc(r.name)}</td>
@@ -558,17 +612,18 @@ async function refresh() {
   try {
     const [liveRes, histRes, qRes, anRes] = await Promise.all([
       fetch('/api/live').then(r => r.json()),
-      fetch('/api/history').then(r => r.json()),
+      fetch(`/api/history?limit=${histLimit}`).then(r => r.json()),
       fetch('/api/quotas').then(r => r.json()),
       fetch('/api/analytics').then(r => r.json()),
     ]);
     liveRows = liveRes.sessions || [];
     histRows = histRes.sessions || [];
+    histTotal = histRes.total || histRows.length;
     lastAn = anRes;
     lastQ = qRes;
     document.getElementById('nav-busy').textContent = liveRows.filter(s => s.status === 'BUSY').length;
     document.getElementById('nav-live').textContent = liveRows.length;
-    document.getElementById('nav-hist').textContent = histRows.length;
+    document.getElementById('nav-hist').textContent = histTotal;
     document.getElementById('nav-proj').textContent = (anRes.by_project || []).length;
     renderSidebarQuotas(qRes);
     renderKPIs(anRes);
@@ -597,15 +652,16 @@ def _enrich_row(d: dict) -> dict:
     return d
 
 
-def _read_sessions_ro(db_path: Path, exited: bool = False, limit: int = 150) -> list[dict]:
+def _read_sessions_ro(db_path: Path, exited: bool = False, limit: int = 300) -> tuple[list[dict], int]:
     conn = open_sqlite_ro(db_path)
     if conn is None:
-        return []
+        return [], 0
     try:
         cond = "ended_at_ms > 0" if exited else "ended_at_ms = 0"
         order = "last_seen_ms DESC" if exited else "tokens_total DESC"
+        total = int(conn.execute(f"SELECT COUNT(*) FROM sessions WHERE {cond}").fetchone()[0])
         rows = conn.execute(f"SELECT * FROM sessions WHERE {cond} ORDER BY {order} LIMIT ?", (limit,)).fetchall()
-        return [_enrich_row(dict(r)) for r in rows]
+        return [_enrich_row(dict(r)) for r in rows], total
     finally:
         conn.close()
 
@@ -634,6 +690,7 @@ def _read_analytics_ro(db_path: Path) -> dict:
         cache_savings = 0.0
         proj_map: dict[str, dict] = {}
         heatmap_7x24 = [[0] * 24 for _ in range(7)]
+        day_map: dict[str, dict] = {}
 
         for r in all_rows:
             cost, sav = _estimate_cost(
@@ -651,10 +708,23 @@ def _read_analytics_ro(db_path: Path) -> dict:
             pe["tokens"] += int(r.get("tokens_total") or 0)
             pe["cost_usd"] += cost
 
-            st_ms = int(r.get("started_at_ms") or 0)
+            st_ms = int(r.get("started_at_ms") or r.get("last_seen_ms") or 0)
             if st_ms > 0:
                 dt = datetime.fromtimestamp(st_ms / 1000.0)
                 heatmap_7x24[dt.weekday()][dt.hour] += 1
+                dkey = dt.strftime("%Y-%m-%d")
+                de = day_map.setdefault(dkey, {"cnt": 0, "tokens": 0})
+                de["cnt"] += 1
+                de["tokens"] += int(r.get("tokens_total") or 0)
+
+        from datetime import timedelta
+        today = datetime.now().date()
+        heatmap_month = []
+        for offset in range(34, -1, -1):
+            d = today - timedelta(days=offset)
+            dkey = d.strftime("%Y-%m-%d")
+            info = day_map.get(dkey, {"cnt": 0, "tokens": 0})
+            heatmap_month.append({"date": dkey, "day": d.strftime("%d/%m"), "cnt": info["cnt"], "tokens": info["tokens"]})
 
         by_project = sorted(proj_map.values(), key=lambda x: (x["tokens"], x["cnt"]), reverse=True)[:12]
 
@@ -718,6 +788,7 @@ def _read_analytics_ro(db_path: Path) -> dict:
             "by_model": by_model,
             "timeline": timeline,
             "heatmap_7x24": heatmap_7x24,
+            "heatmap_month": heatmap_month,
         }
         _ANALYTICS_CACHE = (now, res)
         return res
@@ -784,9 +855,16 @@ def _make_handler(db_path: Path):
                 self.end_headers()
                 self.wfile.write(body)
             elif path == "/api/live":
-                self._send_json({"sessions": _read_sessions_ro(db_path, exited=False)})
+                rows, total = _read_sessions_ro(db_path, exited=False, limit=300)
+                self._send_json({"sessions": rows, "total": total})
             elif path == "/api/history":
-                self._send_json({"sessions": _read_sessions_ro(db_path, exited=True)})
+                qs = parse_qs(parsed.query)
+                try:
+                    lim = max(50, min(10000, int(qs.get("limit", ["300"])[0])))
+                except ValueError:
+                    lim = 300
+                rows, total = _read_sessions_ro(db_path, exited=True, limit=lim)
+                self._send_json({"sessions": rows, "total": total})
             elif path == "/api/analytics":
                 self._send_json(_read_analytics_ro(db_path))
             elif path == "/api/session/turns":
