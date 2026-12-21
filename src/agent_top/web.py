@@ -244,8 +244,8 @@ INDEX_HTML = """<!doctype html>
         <button class="icon-btn" onclick="setTool('opencode', this)">OpenCode</button>
         <div id="hist-controls" style="display:none;margin-left:auto;gap:8px;align-items:center;">
           <span id="hist-showing" class="num" style="color:var(--muted);font-size:12px;"></span>
-          <button class="icon-btn" onclick="loadMoreHistory(500)">+500</button>
-          <button class="icon-btn" onclick="loadMoreHistory(5000)">Show All</button>
+          <button class="icon-btn" id="btn-prev-hist" onclick="goHistoryPage(histPage - 1)">&larr; Prev</button>
+          <button class="icon-btn" id="btn-next-hist" onclick="goHistoryPage(histPage + 1)">Next &rarr;</button>
         </div>
       </div>
       <div class="card" style="padding:0;overflow-x:auto;">
@@ -279,7 +279,7 @@ INDEX_HTML = """<!doctype html>
 </div>
 
 <script>
-let activeTab = 'overview', toolFilter = 'all', onlyWait = false, histLimit = 300, histTotal = 0;
+let activeTab = 'overview', toolFilter = 'all', onlyWait = false, histPage = 0, histPageSize = 100, histTotal = 0;
 let liveRows = [], histRows = [], lastAn = {}, lastQ = {};
 let timelineChart = null, modelChart = null;
 
@@ -290,9 +290,11 @@ function fmtDateTime(ms) {
   const d = new Date(ms);
   return d.toLocaleDateString([], {day:'2-digit', month:'2-digit'}) + ' ' + d.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', hour12:false});
 }
-function loadMoreHistory(step) {
-  histLimit = step >= 5000 ? 10000 : histLimit + step;
-  fetch(`/api/history?limit=${histLimit}`).then(r => r.json()).then(res => {
+function goHistoryPage(p) {
+  const maxPage = Math.max(0, Math.ceil(histTotal / histPageSize) - 1);
+  histPage = Math.max(0, Math.min(maxPage, p));
+  const offset = histPage * histPageSize;
+  fetch(`/api/history?limit=${histPageSize}&offset=${offset}`).then(r => r.json()).then(res => {
     histRows = res.sessions || [];
     histTotal = res.total || histRows.length;
     renderTable();
@@ -513,7 +515,12 @@ function renderTable() {
   const hc = document.getElementById('hist-controls');
   if (hc) hc.style.display = showHist ? 'flex' : 'none';
   if (showHist) {
-    document.getElementById('hist-showing').textContent = `Showing ${histRows.length} of ${histTotal}`;
+    const start = histTotal ? (histPage * histPageSize + 1) : 0;
+    const end = Math.min(histTotal, histPage * histPageSize + histRows.length);
+    const totalPages = Math.max(1, Math.ceil(histTotal / histPageSize));
+    document.getElementById('hist-showing').textContent = `Page ${histPage + 1}/${totalPages} (${start}-${end} of ${histTotal})`;
+    document.getElementById('btn-prev-hist').disabled = histPage <= 0;
+    document.getElementById('btn-next-hist').disabled = (histPage + 1) >= totalPages;
   }
   document.getElementById('table-head').innerHTML = showHist
     ? `<th>Runtime</th><th>Started</th><th>Status</th><th>Action</th><th>Task / Session</th><th>Prompt</th><th>Model</th><th>Project</th><th>In</th><th>Out</th><th>Ctx%</th><th>Est $</th><th>Uptime</th>`
@@ -612,7 +619,7 @@ async function refresh() {
   try {
     const [liveRes, histRes, qRes, anRes] = await Promise.all([
       fetch('/api/live').then(r => r.json()),
-      fetch(`/api/history?limit=${histLimit}`).then(r => r.json()),
+      fetch(`/api/history?limit=${histPageSize}&offset=${histPage * histPageSize}`).then(r => r.json()),
       fetch('/api/quotas').then(r => r.json()),
       fetch('/api/analytics').then(r => r.json()),
     ]);
@@ -652,7 +659,7 @@ def _enrich_row(d: dict) -> dict:
     return d
 
 
-def _read_sessions_ro(db_path: Path, exited: bool = False, limit: int = 300) -> tuple[list[dict], int]:
+def _read_sessions_ro(db_path: Path, exited: bool = False, limit: int = 100, offset: int = 0) -> tuple[list[dict], int]:
     conn = open_sqlite_ro(db_path)
     if conn is None:
         return [], 0
@@ -660,7 +667,10 @@ def _read_sessions_ro(db_path: Path, exited: bool = False, limit: int = 300) -> 
         cond = "ended_at_ms > 0" if exited else "ended_at_ms = 0"
         order = "last_seen_ms DESC" if exited else "tokens_total DESC"
         total = int(conn.execute(f"SELECT COUNT(*) FROM sessions WHERE {cond}").fetchone()[0])
-        rows = conn.execute(f"SELECT * FROM sessions WHERE {cond} ORDER BY {order} LIMIT ?", (limit,)).fetchall()
+        rows = conn.execute(
+            f"SELECT * FROM sessions WHERE {cond} ORDER BY {order} LIMIT ? OFFSET ?",
+            (limit, offset),
+        ).fetchall()
         return [_enrich_row(dict(r)) for r in rows], total
     finally:
         conn.close()
@@ -860,10 +870,14 @@ def _make_handler(db_path: Path):
             elif path == "/api/history":
                 qs = parse_qs(parsed.query)
                 try:
-                    lim = max(50, min(10000, int(qs.get("limit", ["300"])[0])))
+                    lim = max(10, min(1000, int(qs.get("limit", ["100"])[0])))
                 except ValueError:
-                    lim = 300
-                rows, total = _read_sessions_ro(db_path, exited=True, limit=lim)
+                    lim = 100
+                try:
+                    off = max(0, int(qs.get("offset", ["0"])[0]))
+                except ValueError:
+                    off = 0
+                rows, total = _read_sessions_ro(db_path, exited=True, limit=lim, offset=off)
                 self._send_json({"sessions": rows, "total": total})
             elif path == "/api/analytics":
                 self._send_json(_read_analytics_ro(db_path))
