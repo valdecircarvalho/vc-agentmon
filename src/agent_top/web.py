@@ -129,11 +129,11 @@ INDEX_HTML = """<!doctype html>
   .hm-grid { display: grid; grid-template-columns: 30px repeat(24, 1fr); gap: 3px; align-items: center; }
   .hm-day { font-size: 11px; color: var(--muted); text-align: right; padding-right: 6px; }
   .hm-cell { aspect-ratio: 1; border-radius: 4px; background: var(--hover); border: 1px solid rgba(15,23,42,0.03); }
-  .gh-cal { display: inline-grid; grid-template-columns: 28px 1fr; gap: 4px 6px; align-items: start; }
-  .gh-months { display: grid; grid-auto-flow: column; gap: 3px; font-size: 10px; color: var(--muted); height: 14px; }
-  .gh-days { display: grid; grid-template-rows: repeat(7, 12px); gap: 3px; font-size: 10px; color: var(--muted); line-height: 12px; }
-  .gh-grid { display: grid; grid-template-rows: repeat(7, 12px); grid-auto-flow: column; gap: 3px; }
-  .gh-sq { width: 12px; height: 12px; border-radius: 2px; background: var(--hover); border: 1px solid rgba(27,31,35,0.06); }
+  .gh-cal { display: grid; grid-template-columns: 28px 1fr; gap: 4px 6px; align-items: stretch; width: 100%; }
+  .gh-months { display: grid; grid-template-columns: repeat(53, 1fr); gap: 3px; font-size: 11px; color: var(--muted); height: 15px; }
+  .gh-days { display: grid; grid-template-rows: repeat(7, 1fr); gap: 3px; font-size: 10px; color: var(--muted); align-items: center; }
+  .gh-grid { display: grid; grid-template-rows: repeat(7, 1fr); grid-template-columns: repeat(53, 1fr); grid-auto-flow: column; gap: 3px; }
+  .gh-sq { width: 100%; aspect-ratio: 1; border-radius: 3px; background: var(--hover); border: 1px solid rgba(27,31,35,0.06); }
   .hm-legend { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); margin-top: 8px; }
   .hm-dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
 
@@ -203,8 +203,8 @@ INDEX_HTML = """<!doctype html>
         <div class="card">
           <div class="card-title">Activity Heatmap <span>Sessions by day &amp; hour (local)</span></div>
           <div id="heatmap-box" class="hm-wrap"></div>
-          <div class="card-title" style="margin-top:16px;">Contributions (Last 6 Months) <span>Sessions per day</span></div>
-          <div id="month-heatmap-box" style="overflow-x:auto;"></div>
+          <div class="card-title" style="margin-top:16px;">Contributions (Last 12 Months) <span>Sessions per day</span></div>
+          <div id="month-heatmap-box"></div>
         </div>
         <div class="card">
           <div class="card-title">Quotas &amp; Cache Gauges <span>Remaining windows</span></div>
@@ -432,7 +432,7 @@ function renderOverview(an, q) {
   hmHtml += `<div class="hm-legend"><span>Less</span><i class="hm-dot" style="background:var(--hover)"></i><i class="hm-dot" style="background:#bbf7d0"></i><i class="hm-dot" style="background:#86efac"></i><i class="hm-dot" style="background:#22c55e"></i><i class="hm-dot" style="background:#15803d"></i><span>More</span></div>`;
   document.getElementById('heatmap-box').innerHTML = hmHtml;
 
-  // 1b. GitHub-style Contributions Graph (26 weeks x 7 days)
+  // 1b. GitHub-style Contributions Graph (53 weeks x 7 days, full-width)
   const weeks = an.heatmap_weeks || [];
   const mMax = Math.max(1, ...weeks.flatMap(w => w.days.map(d => d.cnt)));
   const ghColor = cnt => {
@@ -443,16 +443,16 @@ function renderOverview(an, q) {
     if (r < 0.75) return '#30a14e';
     return '#216e39';
   };
-  const monthCols = weeks.map(w => `<div style="width:12px;overflow:visible;white-space:nowrap;">${esc(w.month || '')}</div>`).join('');
+  const monthCols = weeks.map((w, idx) => `<div style="overflow:visible;white-space:nowrap;">${idx > 0 ? esc(w.month || '') : ''}</div>`).join('');
   const squares = weeks.flatMap(w => w.days.map(d =>
     `<div class="gh-sq" title="${d.date}: ${d.cnt} sessions · ${fmtNum(d.tokens)} tok" style="background:${ghColor(d.cnt)}"></div>`
   )).join('');
   document.getElementById('month-heatmap-box').innerHTML = `
     <div class="gh-cal">
       <div></div>
-      <div class="gh-months">${monthCols}</div>
+      <div class="gh-months" style="grid-template-columns:repeat(${weeks.length},1fr)">${monthCols}</div>
       <div class="gh-days"><span></span><span>Mon</span><span></span><span>Wed</span><span></span><span>Fri</span><span></span></div>
-      <div class="gh-grid">${squares}</div>
+      <div class="gh-grid" style="grid-template-columns:repeat(${weeks.length},1fr)">${squares}</div>
     </div>
     <div class="hm-legend"><span>Less</span><i class="hm-dot" style="background:var(--hover)"></i><i class="hm-dot" style="background:#9be9a8"></i><i class="hm-dot" style="background:#40c463"></i><i class="hm-dot" style="background:#30a14e"></i><i class="hm-dot" style="background:#216e39"></i><span>More</span></div>`;
 
@@ -744,10 +744,10 @@ def _read_analytics_ro(db_path: Path) -> dict:
 
         from datetime import timedelta
         today = datetime.now().date()
-        # Align to Sunday-start 26 weeks (GitHub contributions graph)
+        # Align to Sunday-start 53 weeks (full 12 months GitHub contributions graph)
         days_since_sun = (today.weekday() + 1) % 7
         end_sat = today + timedelta(days=(6 - days_since_sun))
-        start_sun = end_sat - timedelta(weeks=26) + timedelta(days=1)
+        start_sun = end_sat - timedelta(weeks=53) + timedelta(days=1)
         heatmap_weeks = []
         last_month = ""
         cur = start_sun

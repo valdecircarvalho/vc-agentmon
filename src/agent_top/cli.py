@@ -12,6 +12,7 @@ from rich.console import Console
 from rich.table import Table
 
 from agent_top.app import AgentTopApp, _fmt_num, _fmt_tokens, _fmt_tool_label, _fmt_uptime, _short_cwd
+from agent_top.backfill import run_backfill
 from agent_top.collectors import AgentCollector
 from agent_top.db import HistoryStore
 from agent_top.web import run_web_server
@@ -82,6 +83,7 @@ def main() -> None:
     parser.add_argument("-l", "--list", action="store_true", help="Print live sessions table and exit")
     parser.add_argument("-j", "--json", action="store_true", help="Dump live sessions as JSON and exit")
     parser.add_argument("--history", action="store_true", help="Show exited sessions from SQLite history and exit")
+    parser.add_argument("--backfill", action="store_true", help="Import historical sessions from native tool logs into SQLite")
     parser.add_argument("--web", action="store_true", help="Start web dashboard reading from SQLite")
     parser.add_argument("--serve", action="store_true", help="Run background SQLite collector + web dashboard together")
     parser.add_argument("--host", default="0.0.0.0", help="Web server bind host (default: 0.0.0.0)")
@@ -89,6 +91,11 @@ def main() -> None:
     parser.add_argument("-i", "--interval", type=float, default=2.5, help="Refresh interval in seconds (default: 2.5)")
     parser.add_argument("--db", type=Path, default=None, help="Custom SQLite history DB path")
     args = parser.parse_args()
+
+    if args.backfill:
+        res = run_backfill(args.db)
+        print(f"Backfill complete: {res} (total added: {sum(res.values())})")
+        return
 
     if args.serve or args.web:
         collect_int = max(2.0, args.interval if args.interval != 2.5 else 10.0) if args.serve else None
