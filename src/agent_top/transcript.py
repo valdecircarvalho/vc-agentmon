@@ -8,6 +8,7 @@ import shlex
 from pathlib import Path
 
 from agent_top.collectors.agy import AGY_DB, AGY_HISTORY
+from agent_top.collectors.opencode import OPENCODE_DB
 from agent_top.collectors.proc_utils import open_sqlite_ro
 from agent_top.models import AgentSession
 
@@ -104,9 +105,53 @@ def read_recent_turns(session: AgentSession, limit: int = 12) -> list[tuple[str,
                         turns.append(("USER", str(payload["message"]).replace("\n", " ")[:240]))
                     elif pt == "agent_message" and payload.get("message"):
                         turns.append(("ASSISTANT", str(payload["message"]).replace("\n", " ")[:240]))
-                elif obj.get("type") == "response_item" and payload.get("type") == "function_call":
-                    turns.append(("TOOL", str(payload.get("name", "?"))))
+                elif obj.get("type") == "response_item":
+                    pt = payload.get("type")
+                    if pt in ("function_call", "custom_tool_call"):
+                        turns.append(("TOOL", str(payload.get("name", "?"))))
+                    elif pt == "message":
+                        role = payload.get("role")
+                        if role in ("user", "assistant"):
+                            label = "USER" if role == "user" else "ASSISTANT"
+                            for blk in (payload.get("content") or []):
+                                if isinstance(blk, dict) and blk.get("text"):
+                                    txt = str(blk["text"]).strip().replace("\n", " ")
+                                    # Skip huge system/AGENTS.md injections
+                                    if txt and not txt.startswith("# AGENTS.md") and not txt.startswith("<environment_context>"):
+                                        turns.append((label, txt[:300]))
             return turns[-limit:]
+
+    if session.tool == "opencode" and session.session_id:
+        conn = open_sqlite_ro(OPENCODE_DB)
+        if conn:
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT m.type AS mtype, p.type AS ptype, p.data AS pdata
+                    FROM session_message m
+                    LEFT JOIN session_part p ON p.message_id = m.id
+                    WHERE m.session_id = ?
+                    ORDER BY m.time_created ASC, p.ordinal ASC
+                    """,
+                    (session.session_id,),
+                ).fetchall()
+                turns = []
+                for r in rows:
+                    mtype = str(r["mtype"] or "").upper()
+                    role = "USER" if "USER" in mtype else ("ASSISTANT" if "ASSIST" in mtype else mtype or "MSG")
+                    pdata = r["pdata"]
+                    if pdata:
+                        try:
+                            po = json.loads(pdata)
+                            txt = po.get("text") or po.get("tool") or po.get("name") or ""
+                            if txt:
+                                turns.append((role, str(txt).strip().replace("\n", " ")[:300]))
+                        except Exception:
+                            pass
+                if turns:
+                    return turns[-limit:]
+            finally:
+                conn.close()
 
     if session.tool == "agy" and session.session_id:
         turns: list[tuple[str, str]] = []

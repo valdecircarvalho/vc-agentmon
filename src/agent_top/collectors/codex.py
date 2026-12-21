@@ -165,10 +165,16 @@ def _parse_rollout_incremental(rollout_path_str: str, account: str) -> dict:
                         state["action"] = "reply"
                 elif otype == "response_item":
                     ptype = payload.get("type")
-                    if ptype == "function_call":
+                    if ptype in ("function_call", "custom_tool_call"):
                         state["action"] = f"tool:{payload.get('name', '?')}"
                     elif ptype == "reasoning":
                         state["action"] = "thinking"
+                    elif ptype == "message":
+                        role = payload.get("role")
+                        if role == "user":
+                            state["action"] = "user prompt"
+                        elif role == "assistant":
+                            state["action"] = "reply"
             state["offset"] = fh.tell()
             state["mtime"] = rpath.stat().st_mtime
     except OSError:
