@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -18,7 +19,39 @@ from agent_top.models import AgentSession
 
 AGY_DIR = Path.home() / ".gemini" / "antigravity-cli"
 AGY_DB = AGY_DIR / "conversation_summaries.db"
+AGY_HISTORY = AGY_DIR / "history.jsonl"
 PRESENCE_MARKER = "/presence/"
+
+_AGY_HIST_CACHE: tuple[float, dict[str, str]] = (0.0, {})
+
+
+def _load_latest_prompts() -> dict[str, str]:
+    """Return {conversation_id: latest_prompt} from agy history.jsonl (mtime-cached)."""
+    global _AGY_HIST_CACHE
+    if not AGY_HISTORY.exists():
+        return {}
+    try:
+        mtime = AGY_HISTORY.stat().st_mtime
+        if mtime == _AGY_HIST_CACHE[0]:
+            return _AGY_HIST_CACHE[1]
+        prompts: dict[str, str] = {}
+        with AGY_HISTORY.open("r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                cid = obj.get("conversationId")
+                disp = (obj.get("display") or "").strip()
+                if cid and disp:
+                    prompts[str(cid)] = disp.replace("\n", " ")[:160]
+        _AGY_HIST_CACHE = (mtime, prompts)
+        return prompts
+    except OSError:
+        return {}
 
 
 def _find_presence_conv_id(pid: int) -> str:
@@ -63,6 +96,7 @@ def _load_summaries(conv_ids: list[str]) -> dict[str, dict]:
 def collect_agy(pids: list[int]) -> list[AgentSession]:
     pid_to_conv: dict[int, str] = {pid: _find_presence_conv_id(pid) for pid in pids}
     summaries = _load_summaries([cid for cid in pid_to_conv.values() if cid])
+    latest_prompts = _load_latest_prompts()
     sessions: list[AgentSession] = []
 
     for pid in pids:
@@ -86,6 +120,8 @@ def collect_agy(pids: list[int]) -> list[AgentSession]:
 
         title = str(meta.get("title") or meta.get("agent_name") or f"agy-{pid}")
 
+        prompt = latest_prompts.get(conv_id) or str(meta.get("preview") or "")[:160]
+
         sessions.append(
             AgentSession(
                 session_key=f"agy:{conv_id or pid}",
@@ -105,7 +141,7 @@ def collect_agy(pids: list[int]) -> list[AgentSession]:
                 step_count=int(meta.get("step_count") or 0),
                 session_id=conv_id,
                 parent_id=str(meta.get("parent_conversation_id") or ""),
-                prompt_preview=str(meta.get("preview") or "")[:160],
+                prompt_preview=prompt,
                 cmdline=" ".join(argv)[:240],
                 started_at_ms=create_ms,
                 children=children,

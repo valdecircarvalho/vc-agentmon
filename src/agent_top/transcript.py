@@ -7,7 +7,7 @@ import re
 import shlex
 from pathlib import Path
 
-from agent_top.collectors.agy import AGY_DB
+from agent_top.collectors.agy import AGY_DB, AGY_HISTORY
 from agent_top.collectors.proc_utils import open_sqlite_ro
 from agent_top.models import AgentSession
 
@@ -109,21 +109,35 @@ def read_recent_turns(session: AgentSession, limit: int = 12) -> list[tuple[str,
             return turns[-limit:]
 
     if session.tool == "agy" and session.session_id:
+        turns: list[tuple[str, str]] = []
         conn = open_sqlite_ro(AGY_DB)
         if conn:
             try:
                 row = conn.execute(
-                    "SELECT title, preview, step_count, status FROM conversation_summaries WHERE conversation_id = ?",
+                    "SELECT title, step_count, status FROM conversation_summaries WHERE conversation_id = ?",
                     (session.session_id,),
                 ).fetchone()
                 if row:
-                    return [
-                        ("TITLE", str(row["title"] or "-")),
-                        ("STATUS", f"{row['status']} ({row['step_count']} steps)"),
-                        ("PREVIEW", str(row["preview"] or "-")[:400]),
-                    ]
+                    turns.append(("TITLE", str(row["title"] or "-")))
+                    turns.append(("STATUS", f"{row['status']} ({row['step_count']} steps)"))
             finally:
                 conn.close()
+        if AGY_HISTORY.exists():
+            try:
+                with AGY_HISTORY.open("r", encoding="utf-8", errors="ignore") as fh:
+                    for line in fh:
+                        if session.session_id not in line:
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if obj.get("conversationId") == session.session_id and obj.get("display"):
+                            turns.append(("USER", str(obj["display"]).strip()[:400]))
+            except OSError:
+                pass
+        if turns:
+            return turns[-limit:]
 
     if session.prompt_preview:
         return [("PROMPT", session.prompt_preview)]
