@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "htop/btop-style TUI monitor for Claude Code, Codex, Antigravity (agy), and OpenCode sessions with SQLite history"
 requires-python = ">=3.11"
 dependencies = [
-    "psutil>=6.0.0",
+    "rich>=13.7.0",
     "textual>=1.0.0",
 ]
 
@@ -17,3 +17,18 @@ vcagentmon = "agent_top.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agent_top"]
+
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B"]
+ignore = ["E501"]  # long SQL, inline HTML/JS and Rich markup lines
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

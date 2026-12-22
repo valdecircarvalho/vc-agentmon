@@ -6,13 +6,12 @@ import argparse
 import dataclasses
 import json
 import sqlite3
-import time
 from pathlib import Path
 
 from rich.console import Console
 from rich.table import Table
 
-from agent_top.app import AgentTopApp, _fmt_num, _fmt_tokens, _fmt_tool_label, _fmt_uptime, _short_cwd
+from agent_top.app import AgentTopApp, _fmt_num, _fmt_tool_label, _fmt_uptime, _short_cwd
 from agent_top.backfill import run_backfill
 from agent_top.collectors import AgentCollector
 from agent_top.db import HistoryStore
