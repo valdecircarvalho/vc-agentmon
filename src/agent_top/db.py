@@ -69,11 +69,22 @@ class HistoryStore:
     def __init__(self, db_path: Path = DEFAULT_DB_PATH) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        self.conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA busy_timeout = 10000;")
-        self.conn.executescript(SCHEMA_SQL)
-        self._migrate_columns()
+        self.conn.execute("PRAGMA busy_timeout = 30000;")
+        try:
+            mode = self.conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            if str(mode).lower() != "wal":
+                self.conn.execute("PRAGMA journal_mode = WAL;")
+            self.conn.execute("PRAGMA synchronous = NORMAL;")
+            has_tbl = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions'"
+            ).fetchone()
+            if not has_tbl:
+                self.conn.executescript(SCHEMA_SQL)
+            self._migrate_columns()
+        except sqlite3.OperationalError:
+            pass
         self._last_prune_ms = 0
 
     def _migrate_columns(self) -> None:
@@ -194,15 +205,18 @@ class HistoryStore:
             self._last_prune_ms = now_ms
 
     def get_recent_history(self, limit: int = 100) -> list[sqlite3.Row]:
-        return self.conn.execute(
-            """
-            SELECT * FROM sessions
-            WHERE ended_at_ms > 0
-            ORDER BY last_seen_ms DESC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
+        try:
+            return self.conn.execute(
+                """
+                SELECT * FROM sessions
+                WHERE ended_at_ms > 0
+                ORDER BY last_seen_ms DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
 
     def get_summary_stats(self) -> dict[str, int | float]:
         row = self.conn.execute(

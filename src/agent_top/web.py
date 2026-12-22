@@ -688,6 +688,8 @@ def _read_sessions_ro(db_path: Path, exited: bool = False, limit: int = 100, off
             (limit, offset),
         ).fetchall()
         return [_enrich_row(dict(r)) for r in rows], total
+    except sqlite3.OperationalError:
+        return [], 0
     finally:
         conn.close()
 
@@ -833,6 +835,8 @@ def _read_analytics_ro(db_path: Path) -> dict:
         }
         _ANALYTICS_CACHE = (now, res)
         return res
+    except sqlite3.OperationalError:
+        return _ANALYTICS_CACHE[1] or {}
     finally:
         conn.close()
 
@@ -868,6 +872,8 @@ def _read_session_turns_ro(db_path: Path, session_key: str) -> dict:
         turns = read_recent_turns(sess, limit=24)
         resume_cmd = build_resume_command(d["tool"], d["session_id"], d["cwd"], d.get("account", ""))
         return {"session": d, "turns": turns, "resume_cmd": resume_cmd}
+    except sqlite3.OperationalError:
+        return {"session": {}, "turns": []}
     finally:
         conn.close()
 
