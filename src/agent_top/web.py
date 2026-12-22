@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import ipaddress
 import json
 import logging
+import re
 import signal
+import socket
 import sqlite3
 import threading
 import time
@@ -16,6 +21,7 @@ from urllib.parse import parse_qs, urlparse
 
 from agent_top.collectors import AgentCollector
 from agent_top.collectors.proc_utils import open_sqlite_ro
+from agent_top.config import get_config
 from agent_top.db import DEFAULT_DB_PATH, history_filter, session_from_row
 from agent_top.log import log_limited
 from agent_top.pricing import estimate_cost
@@ -47,7 +53,7 @@ INDEX_HTML = """<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>vcagentmon — Agent Performance &amp; Quotas</title>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+<script src="/static/chart.umd.js"></script>
 <style>
   :root {
     --bg: #f8fafc; --sidebar: #ffffff; --card: #ffffff; --hover: #f1f5f9;
@@ -164,10 +170,10 @@ INDEX_HTML = """<!doctype html>
         <span>vcagentmon</span>
       </div>
       <div class="nav-lbl">Observability</div>
-      <button class="nav-item active" onclick="switchTab('overview', this)">Overview <span class="nav-pill" id="nav-busy">-</span></button>
-      <button class="nav-item" onclick="switchTab('live', this)">Live Fleet <span class="nav-pill" id="nav-live">-</span></button>
-      <button class="nav-item" onclick="switchTab('history', this)">History <span class="nav-pill" id="nav-hist">-</span></button>
-      <button class="nav-item" onclick="switchTab('projects', this)">Projects <span class="nav-pill" id="nav-proj">-</span></button>
+      <button class="nav-item active" data-act="tab" data-arg="overview">Overview <span class="nav-pill" id="nav-busy">-</span></button>
+      <button class="nav-item" data-act="tab" data-arg="live">Live Fleet <span class="nav-pill" id="nav-live">-</span></button>
+      <button class="nav-item" data-act="tab" data-arg="history">History <span class="nav-pill" id="nav-hist">-</span></button>
+      <button class="nav-item" data-act="tab" data-arg="projects">Projects <span class="nav-pill" id="nav-proj">-</span></button>
     </div>
 
     <div class="side-quotas" id="side-quotas"></div>
@@ -177,9 +183,9 @@ INDEX_HTML = """<!doctype html>
     <div class="topbar">
       <h1 id="page-title">Fleet Performance</h1>
       <div class="topbar-right">
-        <input id="search" class="search-box" placeholder="Search task, prompt, project..." oninput="onSearch()">
-        <button class="icon-btn" id="btn-wait" onclick="toggleWait(this)">WAIT only</button>
-        <button class="icon-btn" onclick="document.body.classList.toggle('dark')">Theme</button>
+        <input id="search" class="search-box" placeholder="Search task, prompt, project...">
+        <button class="icon-btn" id="btn-wait" data-act="wait">WAIT only</button>
+        <button class="icon-btn" data-act="theme">Theme</button>
         <span id="updated" class="num" style="color:var(--muted);font-size:12px;"></span>
       </div>
     </div>
@@ -235,15 +241,15 @@ INDEX_HTML = """<!doctype html>
     <!-- VIEW: LIVE FLEET / HISTORY -->
     <div id="view-table" class="view">
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-        <button class="icon-btn active" onclick="setTool('all', this)">All</button>
-        <button class="icon-btn" onclick="setTool('claude', this)">Claude</button>
-        <button class="icon-btn" onclick="setTool('codex', this)">Codex</button>
-        <button class="icon-btn" onclick="setTool('agy', this)">Agy</button>
-        <button class="icon-btn" onclick="setTool('opencode', this)">OpenCode</button>
+        <button class="icon-btn active" data-act="tool" data-arg="all">All</button>
+        <button class="icon-btn" data-act="tool" data-arg="claude">Claude</button>
+        <button class="icon-btn" data-act="tool" data-arg="codex">Codex</button>
+        <button class="icon-btn" data-act="tool" data-arg="agy">Agy</button>
+        <button class="icon-btn" data-act="tool" data-arg="opencode">OpenCode</button>
         <div id="hist-controls" style="display:none;margin-left:auto;gap:8px;align-items:center;">
           <span id="hist-showing" class="num" style="color:var(--muted);font-size:12px;"></span>
-          <button class="icon-btn" id="btn-prev-hist" onclick="goHistoryPage(histPage - 1)">&larr; Prev</button>
-          <button class="icon-btn" id="btn-next-hist" onclick="goHistoryPage(histPage + 1)">Next &rarr;</button>
+          <button class="icon-btn" id="btn-prev-hist" data-act="page" data-arg="-1">&larr; Prev</button>
+          <button class="icon-btn" id="btn-next-hist" data-act="page" data-arg="1">Next &rarr;</button>
         </div>
       </div>
       <div class="card" style="padding:0;overflow-x:auto;">
@@ -266,11 +272,11 @@ INDEX_HTML = """<!doctype html>
   </main>
 </div>
 
-<div id="modal-bg" class="modal-bg" onclick="if(event.target===this) closeModal()">
+<div id="modal-bg" class="modal-bg">
   <div class="modal">
     <div class="modal-head">
       <div id="modal-title" style="font-weight:700;font-size:15px;">Session Replay</div>
-      <button class="icon-btn" onclick="closeModal()">Close (Esc)</button>
+      <button class="icon-btn" data-act="close">Close (Esc)</button>
     </div>
     <div class="modal-body" id="modal-body"></div>
   </div>
@@ -281,7 +287,7 @@ let activeTab = 'overview', toolFilter = 'all', onlyWait = false, histPage = 0, 
 let liveRows = [], histRows = [], lastAn = {}, lastQ = {}, collectorStale = false;
 let timelineChart = null, modelChart = null, costChart = null;
 
-function esc(s) { return String(s||'').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function esc(s) { return String(s||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function fmtNum(n) { if (!n) return '-'; if (n >= 1e9) return (n/1e9).toFixed(2)+'B'; if (n >= 1e6) return (n/1e6).toFixed(1)+'M'; if (n >= 1e3) return (n/1e3).toFixed(1)+'k'; return String(n); }
 function fmtDateTime(ms) {
   if (!ms) return '-';
@@ -402,7 +408,7 @@ function renderKPIs(an) {
   const hiCtx = liveRows.filter(s => (s.context_pct || 0) >= 75).length;
   const tools = an.by_tool || [];
   const maxTool = Math.max(1, ...tools.map(t => t.cnt));
-  const bars = tools.map(t => `<div class="mini-bar" title="${t.tool}: ${t.cnt}" style="height:${Math.max(25, Math.round(t.cnt*100/maxTool))}%;background:var(--${t.tool})"></div>`).join('');
+  const bars = tools.map(t => `<div class="mini-bar" title="${esc(t.tool)}: ${t.cnt}" style="height:${Math.max(25, Math.round(t.cnt*100/maxTool))}%;background:var(--${esc(t.tool)})"></div>`).join('');
 
   const pts = (an.timeline || []).slice(-16).map(p => p.active_cnt);
   const spark = pts.length > 1 ? (() => {
@@ -554,7 +560,7 @@ function renderOverview(an, q) {
 
   const alerts = liveRows.filter(s => s.status === 'WAIT' || (s.context_pct || 0) >= 75).slice(0, 6);
   document.getElementById('ov-attention').innerHTML = alerts.map(s => `
-    <tr onclick="openSession('${encodeURIComponent(s.session_key)}')">
+    <tr data-act="open" data-arg="${esc(s.session_key)}">
       <td style="font-weight:600;color:var(--${esc(s.tool)})">${esc(s.tool.toUpperCase())}</td>
       <td class="truncate">${esc(s.name)}</td>
       <td><span class="status-dot"><i style="background:${statusColor(s.status)}"></i>${esc(s.status)}</span></td>
@@ -595,7 +601,7 @@ function renderTable() {
     const ctxVal = r.context_pct ? `${Math.round(r.context_pct)}%` : '-';
     const cpu = showHist ? r.peak_cpu_pct : r.cur_cpu_pct, mem = showHist ? r.peak_mem_mb : r.cur_mem_mb;
     const dtCol = showHist ? `<td style="color:var(--muted)">${fmtDateTime(r.started_at_ms || r.last_seen_ms)}</td>` : '';
-    return `<tr onclick="openSession('${encodeURIComponent(r.session_key)}')">
+    return `<tr data-act="open" data-arg="${esc(r.session_key)}">
       <td style="font-weight:600;color:var(--${esc(r.tool)})">${esc(toolLbl)}</td>
       ${dtCol}
       <td><span class="status-dot"><i style="background:${statusColor(r.status)}"></i>${esc(r.status)}</span></td>
@@ -629,18 +635,18 @@ function renderCurrentView() {
   else renderTable();
 }
 
-async function openSession(encodedKey) {
+async function openSession(key) {
   document.getElementById('modal-bg').classList.add('open');
   document.getElementById('modal-title').textContent = 'Loading...';
   document.getElementById('modal-body').innerHTML = '';
   let data;
-  try { data = await getJson(`/api/session/turns?key=${encodedKey}`); }
+  try { data = await getJson(`/api/session/turns?key=${encodeURIComponent(key)}`); }
   catch (e) { console.error(e); document.getElementById('modal-title').textContent = 'Failed to load session'; return; }
   const s = data.session || {};
   document.getElementById('modal-title').innerHTML = `<span style="color:var(--${esc(s.tool)})">${esc((s.tool||'').toUpperCase())}</span> ${esc(s.name || s.session_key)} <span style="color:var(--muted);font-weight:400">(pid=${s.pid||0})</span>`;
   let html = `<div style="display:flex;gap:8px;align-items:center;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:8px 12px;">
     <code id="resume-cmd" class="mono" style="flex:1;font-size:12px;overflow-x:auto;white-space:nowrap;">${esc(data.resume_cmd || '')}</code>
-    <button class="icon-btn" id="copy-btn" onclick="copyResume()">Copy Resume</button>
+    <button class="icon-btn" id="copy-btn" data-act="copy">Copy Resume</button>
   </div>
   <div class="mono" style="color:var(--muted);font-size:12px;">
     <b>CWD:</b> ${esc(s.cwd||'-')} &nbsp;|&nbsp; <b>Branch:</b> ${esc(s.git_branch||'-')} &nbsp;|&nbsp; <b>Model:</b> ${esc(s.model||'-')}<br>
@@ -671,6 +677,23 @@ function fallbackCopy(txt, cb) {
   try { document.execCommand('copy'); cb(); } finally { document.body.removeChild(ta); }
 }
 function closeModal() { document.getElementById('modal-bg').classList.remove('open'); }
+// The CSP forbids inline handlers: elements declare data-act / data-arg instead.
+const ACTIONS = {
+  tab: el => switchTab(el.dataset.arg, el),
+  tool: el => setTool(el.dataset.arg, el),
+  wait: el => toggleWait(el),
+  theme: () => document.body.classList.toggle('dark'),
+  page: el => goHistoryPage(histPage + Number(el.dataset.arg)),
+  open: el => openSession(el.dataset.arg),
+  copy: () => copyResume(),
+  close: () => closeModal(),
+};
+document.addEventListener('click', e => {
+  if (e.target.id === 'modal-bg') { closeModal(); return; }
+  const el = e.target.closest('[data-act]');
+  if (el) ACTIONS[el.dataset.act](el);
+});
+document.getElementById('search').addEventListener('input', onSearch);
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
 
 function renderStale(ageMs) {
@@ -714,6 +737,41 @@ refresh();
 </body>
 </html>
 """
+
+CHART_JS = Path(__file__).with_name("static") / "chart.umd.js"
+
+
+def _content_security_policy(html: str) -> str:
+    """Allow only this page's own script (by hash) and files served from here."""
+    script = re.search(r"<script>(.*?)</script>", html, re.S)
+    digest = base64.b64encode(hashlib.sha256(script.group(1).encode()).digest()).decode() if script else ""
+    return (
+        f"default-src 'none'; script-src 'self' 'sha256-{digest}'; style-src 'unsafe-inline'; "
+        "connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    )
+
+
+CSP = _content_security_policy(INDEX_HTML)
+
+
+def _host_allowed(header: str | None) -> bool:
+    """Reject DNS rebinding: a page on evil.example resolving to this machine still sends its own Host.
+
+    IP addresses cannot be rebound, so they are always accepted, as are this machine's own names.
+    """
+    host = (header or "").strip().lower()
+    name = host[1:].partition("]")[0] if host.startswith("[") else host.partition(":")[0]
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        pass
+    name = name.rstrip(".")
+    own = socket.gethostname().lower()
+    allowed = {"localhost", own, f"{own}.local"} | {
+        str(h).lower().rstrip(".") for h in get_config()["web"]["allowed_hosts"]
+    }
+    return name in allowed
 
 
 def _enrich_row(d: dict) -> dict:
@@ -956,6 +1014,14 @@ def _make_handler(db_path: Path):
     quotas = _TtlCache(15.0)
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 15  # seconds a client may stall before its thread is released
+
+        def end_headers(self) -> None:
+            self.send_header("Content-Security-Policy", CSP)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            super().end_headers()
+
         def log_message(self, format: str, *args) -> None:
             return
 
@@ -972,21 +1038,27 @@ def _make_handler(db_path: Path):
         def do_GET(self) -> None:
             try:
                 self._route()
-            except ConnectionError:
-                pass  # the browser went away
+            except (ConnectionError, TimeoutError):
+                self.close_connection = True  # the browser went away or stalled
             except Exception:
                 log.exception("request failed: %s", urlparse(self.path).path)
                 try:
                     self._send_json({"error": "internal"}, status=500)
-                except ConnectionError:
+                except (ConnectionError, TimeoutError):
                     pass
 
         def _route(self) -> None:
+            if not _host_allowed(self.headers.get("Host")):
+                log_limited(log, logging.WARNING, "host", "rejected request for host %r", self.headers.get("Host"))
+                self._send(b"Unknown host. Add it to [web].allowed_hosts in config.toml.\n", "text/plain", 403)
+                return
             parsed = urlparse(self.path)
             path = parsed.path
             qs = parse_qs(parsed.query)
             if path in ("/", "/index.html"):
                 self._send(INDEX_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            elif path == "/static/chart.umd.js":
+                self._send(CHART_JS.read_bytes(), "text/javascript; charset=utf-8")
             elif path == "/healthz":
                 age = _collector_age_ms(db_path)
                 ok = age is not None and age < STALE_AFTER_MS

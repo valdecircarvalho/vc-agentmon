@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
-import signal
 import time
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +17,7 @@ from textual.screen import ModalScreen
 from textual.widgets import DataTable, Footer, Header, Input, Static
 
 from agent_top.collectors import AgentCollector
+from agent_top.collectors.proc_utils import terminate_process
 from agent_top.db import DEFAULT_DB_PATH, session_from_row
 from agent_top.fmt import fmt_num, fmt_tool_label, fmt_uptime, short_cwd
 from agent_top.models import AgentSession
@@ -290,7 +289,7 @@ class AgentTopApp(App[None]):
         self.only_wait: bool = False
         self.paused: bool = False
         self.search_query: str = ""
-        self._kill_confirm: tuple[int, float] | None = None
+        self._kill_confirm: tuple[tuple[int, int], float] | None = None
         self._status_notice: str = ""
 
     def compose(self) -> ComposeResult:
@@ -610,16 +609,21 @@ class AgentTopApp(App[None]):
         s = self._selected_session()
         if s is None or self.show_history:
             return
+        if s.shares_parent_process:
+            self._status_notice = f"{s.name[:30]} runs inside a shared daemon; select the daemon row to stop it"
+            self._render_summary()
+            return
         now = time.time()
-        if self._kill_confirm and self._kill_confirm[0] == s.pid and (now - self._kill_confirm[1]) < 3.0:
+        target = (s.pid, s.start_ticks)
+        if self._kill_confirm and self._kill_confirm[0] == target and (now - self._kill_confirm[1]) < 3.0:
             try:
-                os.kill(s.pid, signal.SIGTERM)
+                terminate_process(s.pid, s.start_ticks)
                 self._status_notice = f"Sent SIGTERM to {s.tool} ({s.pid})"
             except OSError as exc:
                 self._status_notice = f"Kill failed: {exc}"
             self._kill_confirm = None
             self.refresh_data()
         else:
-            self._kill_confirm = (s.pid, now)
+            self._kill_confirm = (target, now)
             self._status_notice = f"Press 'k' again within 3s to SIGTERM {s.tool} PID {s.pid}"
             self._render_summary()

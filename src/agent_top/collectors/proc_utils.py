@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
 import sqlite3
 import threading
 import time
@@ -201,6 +202,22 @@ def read_proc_usage(pid: int) -> tuple[int, int, float] | None:
         return int(fields[19]), int(fields[11]) + int(fields[12]), int(fields[21]) * _PAGE_SIZE / 1048576
     except (OSError, IndexError, ValueError):
         return None
+
+
+def terminate_process(pid: int, start_ticks: int) -> None:
+    """SIGTERM exactly the process that was observed, never another one that reused its pid.
+
+    The pidfd pins whatever process has the pid now; if its start time matches, it is the same one,
+    and the signal goes to it even if the pid is recycled in between.
+    """
+    fd = os.pidfd_open(pid)
+    try:
+        usage = read_proc_usage(pid)
+        if not start_ticks or usage is None or usage[0] != start_ticks:
+            raise ProcessLookupError(f"PID {pid} is no longer the selected session")
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+    finally:
+        os.close(fd)
 
 
 def read_proc_cmdline(pid: int) -> list[str]:

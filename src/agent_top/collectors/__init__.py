@@ -55,6 +55,7 @@ class AgentCollector:
             if s.shares_parent_process:
                 continue  # its resource use is already reported on the parent's row
             measure(s)
+            s.start_ticks = seen[s.pid][0] if s.pid in seen else 0
             for child in s.children:
                 measure(child)
         self._prev = seen

@@ -13,6 +13,7 @@ log = logging.getLogger(__name__)
 
 DEFAULTS: dict[str, dict] = {
     "storage": {"samples_retention_hours": 48, "samples_downsample_after_hours": 6},
+    "web": {"allowed_hosts": []},
     "pricing": {},
     "context_window": {},
     "alerts": {

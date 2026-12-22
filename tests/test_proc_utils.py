@@ -1,4 +1,6 @@
+import signal
 import sqlite3
+import subprocess
 import time
 
 import pytest
@@ -31,3 +33,20 @@ def test_proc_failure_is_not_an_empty_scan(monkeypatch):
     monkeypatch.setattr(proc_utils.os, "scandir", fail)
     with pytest.raises(OSError):
         proc_utils.scan_agent_pids()
+
+
+def test_terminate_only_the_observed_process():
+    child = subprocess.Popen(["sleep", "30"])
+    try:
+        start = proc_utils.read_proc_usage(child.pid)[0]
+        for wrong in (start + 1, 0):
+            with pytest.raises(ProcessLookupError):
+                proc_utils.terminate_process(child.pid, wrong)
+        assert child.poll() is None
+        proc_utils.terminate_process(child.pid, start)
+        assert child.wait(timeout=5) == -signal.SIGTERM
+        with pytest.raises(OSError):
+            proc_utils.terminate_process(child.pid, start)
+    finally:
+        if child.poll() is None:
+            child.kill()

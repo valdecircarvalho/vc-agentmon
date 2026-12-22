@@ -97,6 +97,9 @@ Any number of TUIs can run next to the service. All of them collect and display,
 samples_retention_hours = 48
 samples_downsample_after_hours = 6   # older samples are reduced to one per minute
 
+[web]
+allowed_hosts = []                   # extra names used to open the dashboard; IPs, localhost and the hostname always work
+
 [pricing]                            # USD per 1M tokens; the key is a fragment of the model name
 "glm-5.3" = { input = 0, output = 0, cache_read = 0, cache_write = 0 }
 

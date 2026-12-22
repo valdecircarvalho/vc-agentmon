@@ -1,7 +1,16 @@
 # O que mudou — branch `melhorias/estabilidade`
 
-Implementação de `PLANO_MELHORIAS.md`. Segurança ficou de fora, como combinado: host `0.0.0.0`,
-autenticação, permissões, kill por PID, escape do HTML e CDN seguem como estavam.
+Implementação do plano de melhorias e, depois, dos itens de segurança abaixo.
+
+## Segurança
+
+- **Kill:** o SIGTERM vai só para o processo exato que estava na tela (`pidfd` + horário de início), nunca para outro
+  que tenha reaproveitado o PID. Sessões dentro de um daemon compartilhado não podem ser encerradas isoladamente.
+- **XSS:** nenhum `onclick` inline; os dados vão em `data-arg` escapado, com um único listener.
+- **Chart.js 4.4.7** embutido no pacote (conferido com o hash do npm). O dashboard não carrega nada de fora.
+- **HTTP:** CSP que só aceita os scripts da própria página, validação de `Host` e limite de 15 s por conexão parada.
+  IPs, `localhost` e o nome da máquina funcionam direto; outros nomes entram em `[web].allowed_hosts`.
+- **Por decisão do dono:** sem senha e escutando em `0.0.0.0`, pois roda só na máquina ou VM dele.
 
 ## Travamentos
 

@@ -50,6 +50,7 @@ class AgentSession:
     prompt_preview: str = ""
     cmdline: str = ""
     is_daemon: bool = False
+    start_ticks: int = 0  # kernel start time of pid; (pid, start_ticks) identifies a process uniquely
     shares_parent_process: bool = False  # one of several sessions served by the same daemon
     started_at_ms: int = 0
     updated_at_ms: int = 0

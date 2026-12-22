@@ -107,3 +107,24 @@ def test_table_updates_in_place(tui, make_session):
             assert not rebuilt
 
     asyncio.run(run())
+
+
+def test_kill_needs_confirmation_and_the_same_process(tui, make_session, monkeypatch):
+    calls = []
+    monkeypatch.setattr(app_module, "terminate_process", lambda pid, start: calls.append((pid, start)))
+
+    async def run():
+        a = tui([make_session(start_ticks=7)], interval=60)
+        async with a.run_test(size=(200, 40)) as pilot:
+            await _until(lambda: a.query_one("#main-table").row_count == 1)
+            await pilot.press("k")
+            a._row_to_session["claude:abc"].start_ticks = 8  # pid reused between the two presses
+            await pilot.press("k")
+            assert calls == []
+            await pilot.press("k")
+            assert calls == [(100, 8)]
+            a._row_to_session["claude:abc"].shares_parent_process = True
+            await pilot.press("k", "k")
+            assert len(calls) == 1
+
+    asyncio.run(run())

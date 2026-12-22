@@ -1,4 +1,6 @@
 import json
+import re
+import socket
 import threading
 import time
 import urllib.error
@@ -28,6 +30,7 @@ def server(tmp_path, monkeypatch, make_session):
             return e.code, e.read()
 
     get.recorder = rec
+    get.url = f"http://127.0.0.1:{srv.server_port}"
     yield get
     srv.shutdown()
     srv.server_close()
@@ -105,3 +108,36 @@ def test_timeline_reaches_the_present(server):
     )
     timeline = json.loads(server("/api/analytics")[1])["timeline"]
     assert len(timeline) >= 300 and now - timeline[-1]["ts_ms"] < 120_000
+
+
+def test_only_known_hosts(server, monkeypatch):
+    monkeypatch.setattr(web.socket, "gethostname", lambda: "devbox")
+    ok = ("127.0.0.1:8765", "192.168.0.9", "[::1]:8765", "localhost:8765", "DevBox", "devbox.local")
+    assert all(web._host_allowed(h) for h in ok)
+    assert not any(web._host_allowed(h) for h in ("evil.example", "127.0.0.1.evil.example", "", None))
+    monkeypatch.setitem(web.get_config()["web"], "allowed_hosts", ["mon.lan"])
+    assert web._host_allowed("mon.lan:8765")
+    request = urllib.request.Request(server.url + "/api/live", headers={"Host": "evil.example"})
+    with pytest.raises(urllib.error.HTTPError, match="403"):
+        urllib.request.urlopen(request, timeout=5)
+
+
+def test_csp_and_bundled_chart(server):
+    with urllib.request.urlopen(server.url + "/", timeout=5) as r:
+        csp, html = r.headers["Content-Security-Policy"], r.read().decode()
+    assert "'sha256-" in csp and "unsafe-inline" not in csp.split("style-src")[0]
+    assert not re.search(r"\son\w+=|https?://", html)
+    assert b"Chart.js v4.4.7" in server("/static/chart.umd.js")[1]
+
+
+def test_stalled_client_is_dropped(tmp_path):
+    handler = web._make_handler(tmp_path / "h.db")
+    assert handler.timeout == 15
+    handler.timeout = 0.2
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    with socket.create_connection(srv.server_address, timeout=3) as c:
+        c.sendall(b"GET / HT")
+        assert c.recv(10) == b""  # closed by the server
+    srv.shutdown()
+    srv.server_close()
