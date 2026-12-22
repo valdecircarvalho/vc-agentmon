@@ -21,6 +21,7 @@ from agent_top.collectors.claude import get_claude_quota
 from agent_top.collectors.codex import refresh_all_codex_quotas
 from agent_top.collectors.opencode import get_opencode_totals
 from agent_top.db import HistoryStore
+from agent_top.fmt import fmt_num, fmt_tool_label, fmt_uptime, short_cwd
 from agent_top.models import AgentSession
 from agent_top.transcript import build_resume_command, read_recent_turns
 
@@ -45,46 +46,11 @@ STATE_COLORS = {
 SORT_MODES = ["state", "tokens", "ctx", "uptime", "tool"]
 
 
-def _fmt_uptime(sec: float) -> str:
-    s = int(sec)
-    if s < 60:
-        return f"{s}s"
-    if s < 3600:
-        return f"{s // 60}m{s % 60:02d}s"
-    h = s // 3600
-    m = (s % 3600) // 60
-    if h < 24:
-        return f"{h}h{m:02d}m"
-    return f"{h // 24}d{h % 24}h"
-
-
-def _fmt_num(n: int) -> str:
-    if n <= 0:
-        return "-"
-    if n >= 1_000_000:
-        return f"{n / 1_000_000:.1f}M"
-    if n >= 1_000:
-        return f"{n / 1_000:.1f}k"
-    return str(n)
-
-
-def _fmt_tokens(s: AgentSession) -> str:
-    if s.tool == "agy" and s.step_count > 0:
-        return f"{s.step_count} st"
-    return _fmt_num(s.tokens_total)
-
-
 def _fmt_ctx(pct: float) -> Text:
     if pct <= 0:
         return Text("-", style="dim")
     style = "bold red" if pct >= 85 else ("bold yellow" if pct >= 65 else "green")
     return Text(f"{pct:4.0f}%", style=style)
-
-
-def _fmt_tool_label(s: AgentSession) -> str:
-    if s.account and s.account != "default":
-        return f"{s.tool.upper()}:{s.account}"
-    return s.tool.upper()
 
 
 def _fmt_reset(ts: int | None) -> str:
@@ -139,7 +105,7 @@ def _format_quota_panel(sessions: list[AgentSession]) -> str:
     agy_cnt = sum(1 for s in sessions if s.tool == "agy")
     oc = get_opencode_totals()
     oc_cost = float(oc.get("cost") or 0.0)
-    oc_tok = _fmt_num(int(oc.get("tokens") or 0))
+    oc_tok = fmt_num(int(oc.get("tokens") or 0))
     row2 = [
         f"[{TOOL_COLORS['agy']}]Agy[/] [dim]{agy_cnt} sessões · {agy_steps} steps (sem cota local)[/]",
         f"[{TOOL_COLORS['opencode']}]OpenCode[/] [dim]hist: {oc.get('cnt', 0)} sessões · {oc_tok} tok · ${oc_cost:.2f}[/]",
@@ -157,17 +123,6 @@ def _fmt_spark(values: list[float]) -> str:
         SPARK_CHARS[min(len(SPARK_CHARS) - 1, int((v / peak) * (len(SPARK_CHARS) - 1)))]
         for v in tail
     )
-
-
-def _short_cwd(cwd: str) -> str:
-    if not cwd:
-        return "-"
-    home = str(Path.home())
-    if cwd.startswith(home):
-        cwd = "~" + cwd[len(home) :]
-    if len(cwd) > 34:
-        return "…" + cwd[-33:]
-    return cwd
 
 
 class ConversationModal(ModalScreen[None]):
@@ -430,7 +385,7 @@ class AgentTopApp(App[None]):
             f"{wait_seg}  "
             f"| [bold]Busy:[/] {busy}/{len(self.sessions)}"
             f"{ctx_seg}  "
-            f"| [bold]Tokens:[/] {_fmt_num(total_tokens)}"
+            f"| [bold]Tokens:[/] {fmt_num(total_tokens)}"
         )
         wait_filter_lbl = " [bold #f59e0b](WAIT ONLY)[/]" if self.only_wait else ""
         line2 = (
@@ -460,14 +415,14 @@ class AgentTopApp(App[None]):
             ordered_keys.append(row_key)
             self._row_to_session[row_key] = s
 
-            cwd_disp = _short_cwd(s.cwd)
+            cwd_disp = short_cwd(s.cwd)
             if s.git_branch:
                 cwd_disp = f"{cwd_disp} ({s.git_branch[:14]})"
-            in_disp = f"{s.step_count}st" if (s.tool == "agy" and s.step_count) else _fmt_num(s.tokens_in)
-            out_disp = "-" if s.tool == "agy" else _fmt_num(s.tokens_out)
+            in_disp = f"{s.step_count}st" if (s.tool == "agy" and s.step_count) else fmt_num(s.tokens_in)
+            out_disp = "-" if s.tool == "agy" else fmt_num(s.tokens_out)
 
             table.add_row(
-                Text(_fmt_tool_label(s), style=TOOL_COLORS.get(s.tool, "white")),
+                Text(fmt_tool_label(s), style=TOOL_COLORS.get(s.tool, "white")),
                 str(s.pid),
                 s.tty,
                 Text(s.status, style=STATE_COLORS.get(s.status, "white")),
@@ -478,7 +433,7 @@ class AgentTopApp(App[None]):
                 in_disp,
                 out_disp,
                 _fmt_ctx(s.context_pct),
-                _fmt_uptime(s.uptime_sec),
+                fmt_uptime(s.uptime_sec),
                 key=row_key,
             )
 
@@ -508,11 +463,11 @@ class AgentTopApp(App[None]):
                 str(r["last_action"] or "-")[:14],
                 str(r["name"])[:30],
                 (str(r["model"]) or "-")[:18],
-                _short_cwd(str(r["cwd"]))[:42],
-                _fmt_num(int(r["tokens_in"] or 0)),
-                _fmt_num(int(r["tokens_out"] or 0)),
+                short_cwd(str(r["cwd"]))[:42],
+                fmt_num(int(r["tokens_in"] or 0)),
+                fmt_num(int(r["tokens_out"] or 0)),
                 _fmt_ctx(float(r["context_pct"] or 0.0)),
-                _fmt_uptime(dur),
+                fmt_uptime(dur),
                 key=rk,
             )
 

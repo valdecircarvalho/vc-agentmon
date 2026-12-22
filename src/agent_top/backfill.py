@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
+import sqlite3
 import time
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 
@@ -13,6 +16,8 @@ from agent_top.collectors.codex import _account_name
 from agent_top.collectors.opencode import OPENCODE_DB
 from agent_top.collectors.proc_utils import open_sqlite_ro
 from agent_top.db import DEFAULT_DB_PATH, HistoryStore
+
+log = logging.getLogger(__name__)
 
 
 def _iso_to_ms(val: str | None) -> int:
@@ -24,51 +29,24 @@ def _iso_to_ms(val: str | None) -> int:
         return 0
 
 
-def _insert_historical(store: HistoryStore, row: dict) -> bool:
-    cur = store.conn.execute(
-        """
-        INSERT OR IGNORE INTO sessions (
-            session_key, tool, session_id, pid, tty, name, prompt_preview,
-            model, effort, cwd, git_branch, status, is_daemon, parent_id,
-            started_at_ms, last_seen_ms, ended_at_ms, peak_cpu_pct, peak_mem_mb,
-            tokens_in, tokens_out, tokens_cache, tokens_total, cost_usd,
-            context_pct, account, last_action, step_count, cmdline
-        ) VALUES (?, ?, ?, 0, 'hist', ?, ?, ?, ?, ?, ?, 'EXITED', 0, ?, ?, ?, ?, 0.0, 0.0, ?, ?, ?, ?, ?, 0.0, ?, '', ?, '')
-        """,
-        (
-            row["session_key"],
-            row["tool"],
-            row.get("session_id", ""),
-            row.get("name", "")[:80],
-            row.get("prompt_preview", "")[:160],
-            row.get("model", ""),
-            row.get("effort", ""),
-            row.get("cwd", ""),
-            row.get("git_branch", ""),
-            row.get("parent_id", ""),
-            row["started_at_ms"],
-            row["ended_at_ms"],
-            row["ended_at_ms"],
-            row.get("tokens_in", 0),
-            row.get("tokens_out", 0),
-            row.get("tokens_cache", 0),
-            row.get("tokens_total", 0),
-            row.get("cost_usd", 0.0),
-            row.get("account", ""),
-            row.get("step_count", 0),
-        ),
-    )
-    return cur.rowcount > 0
+def _any_to_ms(val: str | int | float | None) -> int:
+    """Accept epoch seconds, epoch milliseconds, or ISO text (agy has used more than one)."""
+    try:
+        num = float(val or 0)
+    except ValueError:
+        return _iso_to_ms(str(val))
+    return int(num if num >= 1e12 else num * 1000)
 
 
-def _backfill_claude(store: HistoryStore) -> int:
+def _read_claude(skip: set[str]) -> Iterator[dict]:
     if not PROJECTS_DIR.exists():
-        return 0
-    added = 0
+        return
     for jpath in PROJECTS_DIR.glob("*/*.jsonl"):
         if jpath.name.startswith("agent-"):
             continue
         sid = jpath.stem
+        if f"claude:{sid}" in skip:
+            continue
         t_in = t_out = t_cache = 0
         model = cwd = branch = prompt = ""
         first_ms = last_ms = 0
@@ -118,31 +96,25 @@ def _backfill_claude(store: HistoryStore) -> int:
         except OSError:
             continue
 
-        if _insert_historical(
-            store,
-            {
-                "session_key": f"claude:{sid}",
-                "tool": "claude",
-                "session_id": sid,
-                "name": prompt or (Path(cwd).name if cwd else sid[:12]),
-                "prompt_preview": prompt,
-                "model": model,
-                "cwd": cwd,
-                "git_branch": branch,
-                "started_at_ms": first_ms,
-                "ended_at_ms": last_ms,
-                "tokens_in": t_in,
-                "tokens_out": t_out,
-                "tokens_cache": t_cache,
-                "tokens_total": t_in + t_out + t_cache,
-            },
-        ):
-            added += 1
-    return added
+        yield {
+            "session_key": f"claude:{sid}",
+            "tool": "claude",
+            "session_id": sid,
+            "name": prompt or (Path(cwd).name if cwd else sid[:12]),
+            "prompt_preview": prompt,
+            "model": model,
+            "cwd": cwd,
+            "git_branch": branch,
+            "started_at_ms": first_ms,
+            "ended_at_ms": last_ms,
+            "tokens_in": t_in,
+            "tokens_out": t_out,
+            "tokens_cache": t_cache,
+            "tokens_total": t_in + t_out + t_cache,
+        }
 
 
-def _backfill_codex(store: HistoryStore) -> int:
-    added = 0
+def _read_codex(skip: set[str]) -> Iterator[dict]:
     for home_dir in sorted(Path.home().glob(".codex*")):
         if not home_dir.is_dir():
             continue
@@ -163,33 +135,28 @@ def _backfill_codex(store: HistoryStore) -> int:
                 c_ms = int(r["created_at_ms"] or 0)
                 u_ms = int(r["updated_at_ms"] or c_ms)
                 name = str(r["name"] or r["title"] or r["first_user_message"] or sid[:12]).splitlines()[0][:80]
-                if _insert_historical(
-                    store,
-                    {
-                        "session_key": f"codex:{account}:{sid}",
-                        "tool": "codex",
-                        "session_id": sid,
-                        "name": name,
-                        "prompt_preview": str(r["first_user_message"] or "")[:160],
-                        "model": str(r["model"] or ""),
-                        "effort": str(r["reasoning_effort"] or ""),
-                        "cwd": str(r["cwd"] or ""),
-                        "git_branch": str(r["git_branch"] or ""),
-                        "started_at_ms": c_ms,
-                        "ended_at_ms": u_ms,
-                        "tokens_total": int(r["tokens_used"] or 0),
-                        "account": account,
-                    },
-                ):
-                    added += 1
-        except Exception:
-            pass
+                yield {
+                    "session_key": f"codex:{account}:{sid}",
+                    "tool": "codex",
+                    "session_id": sid,
+                    "name": name,
+                    "prompt_preview": str(r["first_user_message"] or "")[:160],
+                    "model": str(r["model"] or ""),
+                    "effort": str(r["reasoning_effort"] or ""),
+                    "cwd": str(r["cwd"] or ""),
+                    "git_branch": str(r["git_branch"] or ""),
+                    "started_at_ms": c_ms,
+                    "ended_at_ms": u_ms,
+                    "tokens_total": int(r["tokens_used"] or 0),
+                    "account": account,
+                }
+        except (sqlite3.Error, ValueError, TypeError, IndexError) as exc:
+            log.warning("backfill: could not read %s: %s", home_dir, exc)
         finally:
             conn.close()
-    return added
 
 
-def _backfill_agy(store: HistoryStore) -> int:
+def _read_agy(skip: set[str]) -> Iterator[dict]:
     prompts_by_cid: dict[str, tuple[int, str]] = {}
     if AGY_HISTORY.exists():
         try:
@@ -210,17 +177,14 @@ def _backfill_agy(store: HistoryStore) -> int:
 
     conn = open_sqlite_ro(AGY_DB)
     if conn is None:
-        return 0
-    added = 0
+        return
     try:
         rows = conn.execute(
             "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, parent_conversation_id FROM conversation_summaries"
         ).fetchall()
         for r in rows:
             cid = str(r["conversation_id"])
-            last_ms = int(r["last_modified_time"] or 0)
-            if last_ms and last_ms < 1_000_000_000_000:
-                last_ms *= 1000
+            last_ms = _any_to_ms(r["last_modified_time"])
             p_info = prompts_by_cid.get(cid)
             start_ms = (p_info[0] if (p_info and p_info[0]) else last_ms) or int(time.time() * 1000)
             end_ms = last_ms or start_ms
@@ -230,34 +194,28 @@ def _backfill_agy(store: HistoryStore) -> int:
                 first_uri = uris.split(",")[0].strip().strip('[]"')
                 if first_uri.startswith("file://"):
                     cwd = first_uri[len("file://") :]
-            if _insert_historical(
-                store,
-                {
-                    "session_key": f"agy:{cid}",
-                    "tool": "agy",
-                    "session_id": cid,
-                    "name": str(r["title"] or cid[:12]),
-                    "prompt_preview": (p_info[1] if p_info else str(r["preview"] or ""))[:160],
-                    "cwd": cwd,
-                    "parent_id": str(r["parent_conversation_id"] or ""),
-                    "started_at_ms": start_ms,
-                    "ended_at_ms": end_ms,
-                    "step_count": int(r["step_count"] or 0),
-                },
-            ):
-                added += 1
-    except Exception:
-        pass
+            yield {
+                "session_key": f"agy:{cid}",
+                "tool": "agy",
+                "session_id": cid,
+                "name": str(r["title"] or cid[:12]),
+                "prompt_preview": (p_info[1] if p_info else str(r["preview"] or ""))[:160],
+                "cwd": cwd,
+                "parent_id": str(r["parent_conversation_id"] or ""),
+                "started_at_ms": start_ms,
+                "ended_at_ms": end_ms,
+                "step_count": int(r["step_count"] or 0),
+            }
+    except (sqlite3.Error, ValueError, TypeError, IndexError) as exc:
+        log.warning("backfill: could not read %s: %s", AGY_DB, exc)
     finally:
         conn.close()
-    return added
 
 
-def _backfill_opencode(store: HistoryStore) -> int:
+def _read_opencode(skip: set[str]) -> Iterator[dict]:
     conn = open_sqlite_ro(OPENCODE_DB)
     if conn is None:
-        return 0
-    added = 0
+        return
     try:
         rows = conn.execute(
             """
@@ -274,41 +232,40 @@ def _backfill_opencode(store: HistoryStore) -> int:
             t_cache = int(r["tokens_cache_read"] or 0) + int(r["tokens_cache_write"] or 0)
             c_ms = int(r["time_created"] or 0)
             u_ms = int(r["time_updated"] or c_ms)
-            if _insert_historical(
-                store,
-                {
-                    "session_key": f"opencode:{sid}",
-                    "tool": "opencode",
-                    "session_id": sid,
-                    "name": str(r["title"] or sid[:12]),
-                    "model": str(r["model"] or ""),
-                    "cwd": str(r["directory"] or ""),
-                    "parent_id": str(r["parent_id"] or ""),
-                    "started_at_ms": c_ms,
-                    "ended_at_ms": u_ms,
-                    "tokens_in": t_in,
-                    "tokens_out": t_out,
-                    "tokens_cache": t_cache,
-                    "tokens_total": t_in + t_out + t_cache,
-                    "cost_usd": float(r["cost"] or 0.0),
-                },
-            ):
-                added += 1
-    except Exception:
-        pass
+            yield {
+                "session_key": f"opencode:{sid}",
+                "tool": "opencode",
+                "session_id": sid,
+                "name": str(r["title"] or sid[:12]),
+                "model": str(r["model"] or ""),
+                "cwd": str(r["directory"] or ""),
+                "parent_id": str(r["parent_id"] or ""),
+                "started_at_ms": c_ms,
+                "ended_at_ms": u_ms,
+                "tokens_in": t_in,
+                "tokens_out": t_out,
+                "tokens_cache": t_cache,
+                "tokens_total": t_in + t_out + t_cache,
+                "cost_usd": float(r["cost"] or 0.0),
+            }
+    except (sqlite3.Error, ValueError, TypeError, IndexError) as exc:
+        log.warning("backfill: could not read %s: %s", OPENCODE_DB, exc)
     finally:
         conn.close()
-    return added
 
 
-def run_backfill(db_path: Path | None = None) -> dict[str, int]:
-    store = HistoryStore(db_path or DEFAULT_DB_PATH)
+def run_backfill(db_path: Path | None = None, refresh: bool = False) -> dict[str, tuple[int, int]]:
+    """Import native history. Returns {tool: (added, updated)}.
+
+    Sources are parsed outside any write transaction; the store commits small batches.
+    """
+    store = HistoryStore(db_path or DEFAULT_DB_PATH, busy_timeout_ms=5000)
     try:
-        with store.conn:
-            c = _backfill_claude(store)
-            x = _backfill_codex(store)
-            a = _backfill_agy(store)
-            o = _backfill_opencode(store)
-        return {"claude": c, "codex": x, "agy": a, "opencode": o}
+        skip = set() if refresh else store.existing_keys()
+        readers = {"claude": _read_claude, "codex": _read_codex, "agy": _read_agy, "opencode": _read_opencode}
+        return {
+            tool: store.insert_historical((r for r in read(skip) if r["session_key"] not in skip), refresh)
+            for tool, read in readers.items()
+        }
     finally:
         store.close()

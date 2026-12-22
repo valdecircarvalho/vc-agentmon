@@ -2,234 +2,402 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
+import threading
 import time
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
+from agent_top.config import get_config
+from agent_top.log import log_limited
 from agent_top.models import AgentSession
+
+log = logging.getLogger(__name__)
 
 DEFAULT_DB_PATH = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "agent-top" / "history.db"
 
-SCHEMA_SQL = """
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
+HEARTBEAT_MS = 60_000  # rewrite an unchanged session at least this often, to keep last_seen_ms fresh
+BATCH_SIZE = 200
 
-CREATE TABLE IF NOT EXISTS sessions (
-    session_key     TEXT PRIMARY KEY,
-    tool            TEXT NOT NULL,
-    session_id      TEXT DEFAULT '',
-    pid             INTEGER DEFAULT 0,
-    tty             TEXT DEFAULT '',
-    name            TEXT DEFAULT '',
-    prompt_preview  TEXT DEFAULT '',
-    model           TEXT DEFAULT '',
-    effort          TEXT DEFAULT '',
-    cwd             TEXT DEFAULT '',
-    git_branch      TEXT DEFAULT '',
-    status          TEXT DEFAULT '',
-    is_daemon       INTEGER DEFAULT 0,
-    parent_id       TEXT DEFAULT '',
-    started_at_ms   INTEGER DEFAULT 0,
-    last_seen_ms    INTEGER DEFAULT 0,
-    ended_at_ms     INTEGER DEFAULT 0,
-    peak_cpu_pct    REAL DEFAULT 0.0,
-    peak_mem_mb     REAL DEFAULT 0.0,
-    tokens_in       INTEGER DEFAULT 0,
-    tokens_out      INTEGER DEFAULT 0,
-    tokens_cache    INTEGER DEFAULT 0,
-    tokens_total    INTEGER DEFAULT 0,
-    cost_usd        REAL DEFAULT 0.0,
-    context_pct     REAL DEFAULT 0.0,
-    account         TEXT DEFAULT '',
-    last_action     TEXT DEFAULT '',
-    step_count      INTEGER DEFAULT 0,
-    cmdline         TEXT DEFAULT ''
-);
 
-CREATE INDEX IF NOT EXISTS idx_sessions_tool_seen ON sessions(tool, last_seen_ms DESC);
+def _add_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
+    existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    for name, definition in columns.items():
+        if name not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
 
-CREATE TABLE IF NOT EXISTS samples (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts_ms       INTEGER NOT NULL,
-    session_key TEXT NOT NULL,
-    cpu_pct     REAL NOT NULL,
-    mem_mb      REAL NOT NULL,
-    child_count INTEGER DEFAULT 0,
-    status      TEXT DEFAULT ''
-);
 
-CREATE INDEX IF NOT EXISTS idx_samples_key_ts ON samples(session_key, ts_ms DESC);
-"""
+def _migrate_1(conn: sqlite3.Connection) -> None:
+    """Base schema. Idempotent: databases older than user_version already have the tables."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sessions (
+            session_key     TEXT PRIMARY KEY,
+            tool            TEXT NOT NULL,
+            session_id      TEXT DEFAULT '',
+            pid             INTEGER DEFAULT 0,
+            tty             TEXT DEFAULT '',
+            name            TEXT DEFAULT '',
+            prompt_preview  TEXT DEFAULT '',
+            model           TEXT DEFAULT '',
+            effort          TEXT DEFAULT '',
+            cwd             TEXT DEFAULT '',
+            git_branch      TEXT DEFAULT '',
+            status          TEXT DEFAULT '',
+            is_daemon       INTEGER DEFAULT 0,
+            parent_id       TEXT DEFAULT '',
+            started_at_ms   INTEGER DEFAULT 0,
+            last_seen_ms    INTEGER DEFAULT 0,
+            ended_at_ms     INTEGER DEFAULT 0,
+            peak_cpu_pct    REAL DEFAULT 0.0,
+            peak_mem_mb     REAL DEFAULT 0.0,
+            tokens_in       INTEGER DEFAULT 0,
+            tokens_out      INTEGER DEFAULT 0,
+            tokens_cache    INTEGER DEFAULT 0,
+            tokens_total    INTEGER DEFAULT 0,
+            cost_usd        REAL DEFAULT 0.0,
+            context_pct     REAL DEFAULT 0.0,
+            account         TEXT DEFAULT '',
+            last_action     TEXT DEFAULT '',
+            step_count      INTEGER DEFAULT 0,
+            cmdline         TEXT DEFAULT ''
+        )
+        """
+    )
+    _add_columns(
+        conn,
+        "sessions",
+        {"context_pct": "REAL DEFAULT 0.0", "account": "TEXT DEFAULT ''", "last_action": "TEXT DEFAULT ''"},
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_tool_seen ON sessions(tool, last_seen_ms DESC)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS samples (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts_ms       INTEGER NOT NULL,
+            session_key TEXT NOT NULL,
+            cpu_pct     REAL NOT NULL,
+            mem_mb      REAL NOT NULL,
+            child_count INTEGER DEFAULT 0,
+            status      TEXT DEFAULT ''
+        )
+        """
+    )
+
+
+def _migrate_2(conn: sqlite3.Connection) -> None:
+    """Collector heartbeat table and indexes that match the queries actually issued.
+
+    The partial indexes are only used when a query repeats their WHERE clause literally.
+    """
+    conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    conn.execute("DROP INDEX IF EXISTS idx_samples_key_ts")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts_ms)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_hist ON sessions(last_seen_ms DESC) WHERE ended_at_ms > 0")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_live ON sessions(session_key) WHERE ended_at_ms = 0")
+
+
+MIGRATIONS = [_migrate_1, _migrate_2]
+SCHEMA_VERSION = len(MIGRATIONS)
+
+# How each column is updated when the session row already exists.
+_REPLACE = "excluded.{c}"
+_KEEP_IF_EMPTY = "CASE WHEN excluded.{c} != '' THEN excluded.{c} ELSE sessions.{c} END"
+_MAX = "MAX(sessions.{c}, excluded.{c})"
+_IMMUTABLE = ""
+
+_COLUMNS: dict[str, str] = {
+    "session_key": _IMMUTABLE,
+    "tool": _IMMUTABLE,
+    "session_id": _IMMUTABLE,
+    "started_at_ms": _IMMUTABLE,
+    "pid": _REPLACE,
+    "tty": _REPLACE,
+    "status": _REPLACE,
+    "is_daemon": _REPLACE,
+    "context_pct": _REPLACE,
+    "cmdline": _REPLACE,
+    "last_seen_ms": _REPLACE,
+    "ended_at_ms": _REPLACE,
+    "name": _KEEP_IF_EMPTY,
+    "prompt_preview": _KEEP_IF_EMPTY,
+    "model": _KEEP_IF_EMPTY,
+    "effort": _KEEP_IF_EMPTY,
+    "cwd": _KEEP_IF_EMPTY,
+    "git_branch": _KEEP_IF_EMPTY,
+    "parent_id": _KEEP_IF_EMPTY,
+    "account": _KEEP_IF_EMPTY,
+    "last_action": _KEEP_IF_EMPTY,
+    "peak_cpu_pct": _MAX,
+    "peak_mem_mb": _MAX,
+    "tokens_in": _MAX,
+    "tokens_out": _MAX,
+    "tokens_cache": _MAX,
+    "tokens_total": _MAX,
+    "cost_usd": _MAX,
+    "step_count": _MAX,
+}
+# Change every tick on their own, so they must not trigger a rewrite.
+_VOLATILE = {"last_seen_ms", "peak_cpu_pct", "peak_mem_mb"}
+_FINGERPRINT = [c for c in _COLUMNS if c not in _VOLATILE]
+
+_INSERT_SQL = "INTO sessions ({}) VALUES ({})".format(", ".join(_COLUMNS), ", ".join(f":{c}" for c in _COLUMNS))
+_UPSERT_SQL = f"INSERT {_INSERT_SQL} ON CONFLICT(session_key) DO UPDATE SET " + ", ".join(
+    f"{c} = {rule.format(c=c)}" for c, rule in _COLUMNS.items() if rule
+)
+
+# Fields --backfill --refresh may overwrite, and only when the source provides them.
+_REFRESHABLE = ("tokens_in", "tokens_out", "tokens_cache", "tokens_total", "model", "cost_usd", "step_count")
+
+
+def _session_row(s: AgentSession) -> dict:
+    row = {c: getattr(s, c) for c in _COLUMNS if hasattr(s, c)}
+    row["is_daemon"] = int(s.is_daemon)
+    row["peak_cpu_pct"] = s.cpu_pct
+    row["peak_mem_mb"] = s.mem_mb
+    row["ended_at_ms"] = 0
+    return row
 
 
 class HistoryStore:
-    """Stores live snapshots and historical session metrics in SQLite."""
+    """Stores live snapshots and historical session metrics in SQLite.
 
-    def __init__(self, db_path: Path = DEFAULT_DB_PATH) -> None:
+    Writes and reads use separate connections, so a reader (the TUI thread) never waits for a
+    write or a VACUUM running in a worker thread. No public method raises sqlite3.Error.
+    """
+
+    def __init__(self, db_path: Path = DEFAULT_DB_PATH, busy_timeout_ms: int = 250) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.db_path), timeout=30.0)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA busy_timeout = 30000;")
-        try:
-            mode = self.conn.execute("PRAGMA journal_mode;").fetchone()[0]
-            if str(mode).lower() != "wal":
-                self.conn.execute("PRAGMA journal_mode = WAL;")
-            self.conn.execute("PRAGMA synchronous = NORMAL;")
-            has_tbl = self.conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions'"
-            ).fetchone()
-            if not has_tbl:
-                self.conn.executescript(SCHEMA_SQL)
-            self._migrate_columns()
-        except sqlite3.OperationalError:
-            pass
-        self._last_prune_ms = 0
+        self._lock = threading.Lock()
+        self._read_lock = threading.Lock()
+        self.conn = self._connect(busy_timeout_ms)
+        self._read_conn = self._connect(250)
+        self._ready = False
+        self._fingerprints: dict[str, tuple] = {}
+        self._last_write_ms: dict[str, int] = {}
+        self._peaks: dict[str, tuple[float, float]] = {}
+        self._first_snapshot = True
+        self._vacuum_checked = False
+        with self._lock:
+            self._ensure_schema()
 
-    def _migrate_columns(self) -> None:
-        existing = {r[1] for r in self.conn.execute("PRAGMA table_info(sessions)").fetchall()}
-        migrations = [
-            ("context_pct", "REAL DEFAULT 0.0"),
-            ("account", "TEXT DEFAULT ''"),
-            ("last_action", "TEXT DEFAULT ''"),
-        ]
-        for col, col_def in migrations:
-            if col not in existing:
-                self.conn.execute(f"ALTER TABLE sessions ADD COLUMN {col} {col_def}")
+    def _connect(self, busy_timeout_ms: int) -> sqlite3.Connection:
+        # isolation_level=None: transactions are always explicit (see _write_tx)
+        conn = sqlite3.connect(
+            str(self.db_path), timeout=busy_timeout_ms / 1000, isolation_level=None, check_same_thread=False
+        )
+        conn.row_factory = sqlite3.Row
+        return conn
 
     def close(self) -> None:
-        self.conn.close()
+        with self._lock:
+            self.conn.close()
+        with self._read_lock:
+            self._read_conn.close()
 
-    def record_snapshot(self, sessions: list[AgentSession], sample_metrics: bool = True) -> None:
+    # -- writing -------------------------------------------------------------------------------
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+        """Caller must hold self._lock. IMMEDIATE takes the write lock up front, honouring busy_timeout."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self.conn
+        except BaseException:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+        else:
+            self.conn.execute("COMMIT")
+
+    def _ensure_schema(self) -> bool:
+        """Apply pending migrations. Caller must hold self._lock; retried on the next write if it fails."""
+        if self._ready:
+            return True
+        try:
+            if str(self.conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
+                self.conn.execute("PRAGMA journal_mode = WAL")
+            self.conn.execute("PRAGMA synchronous = NORMAL")
+            if self.conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+                with self._write_tx() as conn:
+                    # Re-read inside the transaction: another process may have just migrated.
+                    version = conn.execute("PRAGMA user_version").fetchone()[0]
+                    for number, migrate in enumerate(MIGRATIONS[version:], start=version + 1):
+                        log.info("migrating %s to schema version %d", self.db_path, number)
+                        migrate(conn)
+                        conn.execute(f"PRAGMA user_version = {number}")
+            self._ready = True
+        except sqlite3.Error as exc:
+            log_limited(log, logging.WARNING, "schema", "database not ready, will retry: %s", exc)
+        return self._ready
+
+    def record_snapshot(self, sessions: list[AgentSession], sample_metrics: bool = True) -> bool:
+        """Persist the live sessions. Returns False (and logs) if the database is unavailable."""
         now_ms = int(time.time() * 1000)
-        active_keys = {s.session_key for s in sessions}
+        rows = {s.session_key: _session_row(s) for s in sessions}
+        prints = {key: tuple(row[c] for c in _FINGERPRINT) for key, row in rows.items()}
 
-        with self.conn:
-            # Mark previously active sessions as EXITED if they disappeared
-            if active_keys:
-                placeholders = ",".join("?" for _ in active_keys)
-                self.conn.execute(
-                    f"""
-                    UPDATE sessions
-                    SET status = 'EXITED', ended_at_ms = ?
-                    WHERE ended_at_ms = 0 AND session_key NOT IN ({placeholders})
-                    """,
-                    [now_ms, *active_keys],
-                )
-            else:
-                self.conn.execute(
-                    "UPDATE sessions SET status = 'EXITED', ended_at_ms = ? WHERE ended_at_ms = 0",
-                    (now_ms,),
-                )
+        changed: list[dict] = []
+        for key, row in rows.items():
+            cpu, mem = self._peaks.get(key, (0.0, 0.0))
+            peak = (max(cpu, row["peak_cpu_pct"]), max(mem, row["peak_mem_mb"]))
+            self._peaks[key] = peak
+            if self._fingerprints.get(key) == prints[key] and now_ms - self._last_write_ms[key] < HEARTBEAT_MS:
+                continue
+            row["peak_cpu_pct"], row["peak_mem_mb"] = peak
+            row["started_at_ms"] = row["started_at_ms"] or now_ms
+            row["last_seen_ms"] = now_ms
+            changed.append(row)
 
-            for s in sessions:
-                self.conn.execute(
-                    """
-                    INSERT INTO sessions (
-                        session_key, tool, session_id, pid, tty, name, prompt_preview,
-                        model, effort, cwd, git_branch, status, is_daemon, parent_id,
-                        started_at_ms, last_seen_ms, ended_at_ms, peak_cpu_pct, peak_mem_mb,
-                        tokens_in, tokens_out, tokens_cache, tokens_total, cost_usd,
-                        context_pct, account, last_action, step_count, cmdline
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(session_key) DO UPDATE SET
-                        pid = excluded.pid,
-                        tty = excluded.tty,
-                        name = CASE WHEN excluded.name != '' THEN excluded.name ELSE sessions.name END,
-                        prompt_preview = CASE WHEN excluded.prompt_preview != '' THEN excluded.prompt_preview ELSE sessions.prompt_preview END,
-                        model = CASE WHEN excluded.model != '' THEN excluded.model ELSE sessions.model END,
-                        effort = CASE WHEN excluded.effort != '' THEN excluded.effort ELSE sessions.effort END,
-                        cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE sessions.cwd END,
-                        git_branch = CASE WHEN excluded.git_branch != '' THEN excluded.git_branch ELSE sessions.git_branch END,
-                        status = excluded.status,
-                        is_daemon = excluded.is_daemon,
-                        parent_id = CASE WHEN excluded.parent_id != '' THEN excluded.parent_id ELSE sessions.parent_id END,
-                        last_seen_ms = excluded.last_seen_ms,
-                        ended_at_ms = 0,
-                        peak_cpu_pct = MAX(sessions.peak_cpu_pct, excluded.peak_cpu_pct),
-                        peak_mem_mb = MAX(sessions.peak_mem_mb, excluded.peak_mem_mb),
-                        tokens_in = MAX(sessions.tokens_in, excluded.tokens_in),
-                        tokens_out = MAX(sessions.tokens_out, excluded.tokens_out),
-                        tokens_cache = MAX(sessions.tokens_cache, excluded.tokens_cache),
-                        tokens_total = MAX(sessions.tokens_total, excluded.tokens_total),
-                        cost_usd = MAX(sessions.cost_usd, excluded.cost_usd),
-                        context_pct = excluded.context_pct,
-                        account = CASE WHEN excluded.account != '' THEN excluded.account ELSE sessions.account END,
-                        last_action = CASE WHEN excluded.last_action != '' THEN excluded.last_action ELSE sessions.last_action END,
-                        step_count = MAX(sessions.step_count, excluded.step_count),
-                        cmdline = excluded.cmdline
-                    """,
-                    (
-                        s.session_key,
-                        s.tool,
-                        s.session_id,
-                        s.pid,
-                        s.tty,
-                        s.name,
-                        s.prompt_preview,
-                        s.model,
-                        s.effort,
-                        s.cwd,
-                        s.git_branch,
-                        s.status,
-                        int(s.is_daemon),
-                        s.parent_id,
-                        s.started_at_ms or now_ms,
-                        now_ms,
-                        s.cpu_pct,
-                        s.mem_mb,
-                        s.tokens_in,
-                        s.tokens_out,
-                        s.tokens_cache,
-                        s.tokens_total,
-                        s.cost_usd,
-                        s.context_pct,
-                        s.account,
-                        s.last_action,
-                        s.step_count,
-                        s.cmdline,
-                    ),
-                )
-                if sample_metrics:
-                    self.conn.execute(
-                        "INSERT INTO samples (ts_ms, session_key, cpu_pct, mem_mb, child_count, status) VALUES (?, ?, ?, ?, ?, ?)",
-                        (now_ms, s.session_key, s.cpu_pct, s.mem_mb, len(s.children), s.status),
+        with self._lock:
+            if not self._ensure_schema():
+                return False
+            try:
+                with self._write_tx() as conn:
+                    # Sessions that vanished while nobody was collecting ended when last seen, not now.
+                    ended = "MAX(last_seen_ms, started_at_ms, 1)" if self._first_snapshot else str(now_ms)
+                    placeholders = ",".join("?" for _ in rows)
+                    conn.execute(
+                        f"UPDATE sessions SET status = 'EXITED', ended_at_ms = {ended} "
+                        f"WHERE ended_at_ms = 0 AND session_key NOT IN ({placeholders})",
+                        list(rows),
                     )
+                    conn.executemany(_UPSERT_SQL, changed)
+                    if sample_metrics:
+                        conn.executemany(
+                            "INSERT INTO samples (ts_ms, session_key, cpu_pct, mem_mb, child_count, status) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            [
+                                (now_ms, key, s.cpu_pct, s.mem_mb, len(s.children), s.status)
+                                for key, s in {s.session_key: s for s in sessions}.items()
+                            ],
+                        )
+                    self._set_meta(conn, "last_collect_ms", now_ms)
+            except sqlite3.Error as exc:
+                log_limited(log, logging.WARNING, "snapshot", "snapshot not recorded: %s", exc)
+                return False
 
-        # Prune samples older than 48h once every 5 minutes
-        if now_ms - self._last_prune_ms > 300_000:
-            cutoff_ms = now_ms - (48 * 3600 * 1000)
-            with self.conn:
-                self.conn.execute("DELETE FROM samples WHERE ts_ms < ?", (cutoff_ms,))
-            self._last_prune_ms = now_ms
+        self._first_snapshot = False
+        for row in changed:
+            self._last_write_ms[row["session_key"]] = now_ms
+        self._fingerprints = prints
+        for cache in (self._last_write_ms, self._peaks):
+            for key in cache.keys() - rows.keys():
+                del cache[key]
+        return True
+
+    @staticmethod
+    def _set_meta(conn: sqlite3.Connection, key: str, value: object) -> None:
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, str(value)),
+        )
+
+    def maintain(self) -> bool:
+        """Prune old samples and reclaim space. Only the process recording snapshots should call this."""
+        now_ms = int(time.time() * 1000)
+        cutoff_ms = now_ms - int(get_config()["storage"]["samples_retention_hours"] * 3_600_000)
+        with self._lock:
+            if not self._ensure_schema():
+                return False
+            try:
+                with self._write_tx() as conn:
+                    conn.execute("DELETE FROM samples WHERE ts_ms < ?", (cutoff_ms,))
+                if not self._vacuum_checked:
+                    pages = self.conn.execute("PRAGMA page_count").fetchone()[0]
+                    free = self.conn.execute("PRAGMA freelist_count").fetchone()[0]
+                    if pages > 2500 and free / pages > 0.25:
+                        log.info("vacuuming %s (%d of %d pages free)", self.db_path, free, pages)
+                        self.conn.execute("VACUUM")
+                    self._vacuum_checked = True
+                self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                return True
+            except sqlite3.Error as exc:
+                log_limited(log, logging.WARNING, "maintain", "maintenance postponed: %s", exc)
+                return False
+
+    def insert_historical(self, rows: Iterable[dict], refresh: bool = False) -> tuple[int, int]:
+        """Import finished sessions in short transactions. Returns (added, updated).
+
+        With refresh, existing *finished* sessions get the fields the source provides overwritten.
+        """
+        added = updated = 0
+        batch: list[dict] = []
+        for row in rows:
+            batch.append(row)
+            if len(batch) >= BATCH_SIZE:
+                a, u = self._insert_batch(batch, refresh)
+                added, updated, batch = added + a, updated + u, []
+        if batch:
+            a, u = self._insert_batch(batch, refresh)
+            added, updated = added + a, updated + u
+        return added, updated
+
+    def _insert_batch(self, batch: list[dict], refresh: bool, attempts: int = 5) -> tuple[int, int]:
+        for attempt in range(1, attempts + 1):
+            try:
+                with self._lock:
+                    if not self._ensure_schema():
+                        raise sqlite3.OperationalError("schema not ready")
+                    added = updated = 0
+                    with self._write_tx() as conn:
+                        for row in batch:
+                            full = {c: 0 if rule == _MAX else "" for c, rule in _COLUMNS.items()}
+                            full |= {"pid": 0, "is_daemon": 0, "context_pct": 0.0, "tty": "hist", "status": "EXITED"}
+                            full |= {k: v for k, v in row.items() if k in _COLUMNS}
+                            full["name"], full["prompt_preview"] = full["name"][:80], full["prompt_preview"][:160]
+                            full["last_seen_ms"] = full["ended_at_ms"]
+                            if conn.execute(f"INSERT OR IGNORE {_INSERT_SQL}", full).rowcount > 0:
+                                added += 1
+                                continue
+                            fields = [c for c in _REFRESHABLE if row.get(c) not in (None, "")]
+                            if refresh and fields:
+                                sets = ", ".join(f"{c} = :{c}" for c in fields)
+                                updated += conn.execute(
+                                    f"UPDATE sessions SET {sets} WHERE session_key = :session_key AND ended_at_ms > 0",
+                                    {c: row[c] for c in (*fields, "session_key")},
+                                ).rowcount
+                return added, updated
+            except sqlite3.OperationalError as exc:
+                log.warning("backfill batch attempt %d/%d failed: %s", attempt, attempts, exc)
+                if attempt < attempts:
+                    time.sleep(1.0)
+        raise RuntimeError(f"could not write to {self.db_path}: database stayed locked")
+
+    # -- reading -------------------------------------------------------------------------------
+
+    def _read(self, sql: str, params: tuple | list = ()) -> list[sqlite3.Row]:
+        with self._read_lock:
+            try:
+                return self._read_conn.execute(sql, params).fetchall()
+            except sqlite3.Error as exc:
+                log_limited(log, logging.WARNING, "read", "history read failed: %s", exc)
+                return []
+
+    def existing_keys(self) -> set[str]:
+        return {r[0] for r in self._read("SELECT session_key FROM sessions")}
+
+    def get_session(self, session_key: str) -> sqlite3.Row | None:
+        rows = self._read("SELECT * FROM sessions WHERE session_key = ?", (session_key,))
+        return rows[0] if rows else None
 
     def get_recent_history(self, limit: int = 100) -> list[sqlite3.Row]:
-        try:
-            return self.conn.execute(
-                """
-                SELECT * FROM sessions
-                WHERE ended_at_ms > 0
-                ORDER BY last_seen_ms DESC
-                LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
-        except sqlite3.OperationalError:
-            return []
+        return self._read(
+            "SELECT * FROM sessions WHERE ended_at_ms > 0 ORDER BY last_seen_ms DESC LIMIT ?", (limit,)
+        )
 
     def get_summary_stats(self) -> dict[str, int | float]:
-        try:
-            row = self.conn.execute(
-                """
-                SELECT
-                    COUNT(*) AS total_sessions,
-                    SUM(CASE WHEN ended_at_ms = 0 THEN 1 ELSE 0 END) AS active_sessions,
-                    COALESCE(SUM(tokens_total), 0) AS total_tokens,
-                    COALESCE(SUM(cost_usd), 0.0) AS total_cost
-                FROM sessions
-                """
-            ).fetchone()
-            return dict(row) if row else {}
-        except sqlite3.OperationalError:
-            return {}
+        rows = self._read(
+            """
+            SELECT COUNT(*) AS total_sessions,
+                   COALESCE(SUM(ended_at_ms = 0), 0) AS active_sessions,
+                   COALESCE(SUM(tokens_total), 0) AS total_tokens,
+                   COALESCE(SUM(cost_usd), 0.0) AS total_cost
+            FROM sessions
+            """
+        )
+        return dict(rows[0]) if rows else {}
