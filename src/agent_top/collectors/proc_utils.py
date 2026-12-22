@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
+import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 
+from agent_top.log import log_limited
 from agent_top.models import ChildProc
+
+log = logging.getLogger(__name__)
 
 _BOOT_TIME: float | None = None
 _CLK_TCK = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
@@ -28,17 +34,64 @@ def _get_boot_time() -> float:
     return _BOOT_TIME
 
 
-def open_sqlite_ro(path: Path) -> sqlite3.Connection | None:
-    """Open an existing SQLite database in read-only URI mode without blocking."""
+def open_sqlite_ro(path: Path, timeout_s: float = 0.25) -> sqlite3.Connection | None:
+    """Open an existing SQLite database read-only. The timeout is short: other tools own these files."""
     if not path.exists():
         return None
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10.0)
+        conn = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=timeout_s)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 10000;")
         return conn
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        log.debug("cannot open %s: %s", path, exc)
         return None
+
+
+_FOREIGN_CACHE: OrderedDict[tuple, tuple[tuple, float, list[dict]]] = OrderedDict()
+_FOREIGN_LOCK = threading.Lock()
+
+
+def _db_signature(path: Path) -> tuple:
+    sig = []
+    for f in (path, path.with_name(path.name + "-wal")):
+        try:
+            st = f.stat()
+            sig.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append(None)
+    return tuple(sig)
+
+
+def query_foreign_db(path: Path, sql: str, params: tuple = (), min_age_s: float = 0.0) -> list[dict]:
+    """Query another tool's database without ever blocking on it.
+
+    The result is reused while the files are unchanged (or younger than min_age_s), and the last good
+    result is returned if the query fails, so sessions do not flicker. Callers must not mutate it.
+    """
+    key = (str(path), sql, params)
+    now = time.monotonic()
+    signature = _db_signature(path)
+    with _FOREIGN_LOCK:
+        cached = _FOREIGN_CACHE.get(key)
+    if cached and (cached[0] == signature or now - cached[1] < min_age_s):
+        return cached[2]
+    stale = cached[2] if cached else []
+    conn = open_sqlite_ro(path)
+    if conn is None:
+        return stale
+    try:
+        rows = [dict(r) for r in conn.execute(sql, params)]
+    except sqlite3.Error as exc:
+        log_limited(log, logging.WARNING, f"foreign:{path}", "using last known data from %s: %s", path, exc)
+        return stale
+    finally:
+        conn.close()
+    with _FOREIGN_LOCK:
+        _FOREIGN_CACHE[key] = (signature, now, rows)
+        _FOREIGN_CACHE.move_to_end(key)
+        while len(_FOREIGN_CACHE) > 64:
+            _FOREIGN_CACHE.popitem(last=False)
+    return rows
 
 
 def get_git_branch(cwd: str) -> str:
@@ -75,34 +128,34 @@ def get_git_branch(cwd: str) -> str:
 
 
 def scan_agent_pids() -> dict[str, list[int]]:
-    """Scan /proc/<pid>/comm directly in <2ms and bucket agent PIDs."""
+    """Scan /proc/<pid>/comm directly in <2ms and bucket agent PIDs.
+
+    Raises OSError if /proc cannot be listed: an empty result would mark every session as exited.
+    """
     buckets: dict[str, list[int]] = {
         "claude": [],
         "codex": [],
         "agy": [],
         "opencode": [],
     }
-    try:
-        with os.scandir("/proc") as it:
-            for entry in it:
-                name = entry.name
-                if not name.isdigit():
-                    continue
-                try:
-                    with open(f"/proc/{name}/comm", "r", encoding="utf-8", errors="ignore") as fh:
-                        comm = fh.read().strip().lower()
-                except OSError:
-                    continue
-                if comm == "claude":
-                    buckets["claude"].append(int(name))
-                elif comm in ("codex", "codex-code-mode"):
-                    buckets["codex"].append(int(name))
-                elif comm == "agy":
-                    buckets["agy"].append(int(name))
-                elif comm == "opencode":
-                    buckets["opencode"].append(int(name))
-    except OSError:
-        pass
+    with os.scandir("/proc") as it:
+        for entry in it:
+            name = entry.name
+            if not name.isdigit():
+                continue
+            try:
+                with open(f"/proc/{name}/comm", "r", encoding="utf-8", errors="ignore") as fh:
+                    comm = fh.read().strip().lower()
+            except OSError:
+                continue
+            if comm == "claude":
+                buckets["claude"].append(int(name))
+            elif comm in ("codex", "codex-code-mode"):
+                buckets["codex"].append(int(name))
+            elif comm == "agy":
+                buckets["agy"].append(int(name))
+            elif comm == "opencode":
+                buckets["opencode"].append(int(name))
     return buckets
 
 

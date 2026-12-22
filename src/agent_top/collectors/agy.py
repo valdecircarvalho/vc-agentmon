@@ -8,7 +8,7 @@ from pathlib import Path
 
 from agent_top.collectors.proc_utils import (
     get_git_branch,
-    open_sqlite_ro,
+    query_foreign_db,
     read_direct_children,
     read_proc_cmdline,
     read_proc_cwd,
@@ -22,7 +22,7 @@ AGY_DB = AGY_DIR / "conversation_summaries.db"
 AGY_HISTORY = AGY_DIR / "history.jsonl"
 PRESENCE_MARKER = "/presence/"
 
-_AGY_HIST_CACHE: tuple[float, dict[str, str]] = (0.0, {})
+_AGY_HIST_CACHE: tuple[tuple, dict[str, str]] = ((), {})
 
 
 def _load_latest_prompts() -> dict[str, str]:
@@ -31,8 +31,9 @@ def _load_latest_prompts() -> dict[str, str]:
     if not AGY_HISTORY.exists():
         return {}
     try:
-        mtime = AGY_HISTORY.stat().st_mtime
-        if mtime == _AGY_HIST_CACHE[0]:
+        st = AGY_HISTORY.stat()
+        signature = (st.st_mtime_ns, st.st_size)
+        if signature == _AGY_HIST_CACHE[0]:
             return _AGY_HIST_CACHE[1]
         prompts: dict[str, str] = {}
         with AGY_HISTORY.open("r", encoding="utf-8", errors="ignore") as fh:
@@ -48,7 +49,7 @@ def _load_latest_prompts() -> dict[str, str]:
                 disp = (obj.get("display") or "").strip()
                 if cid and disp:
                     prompts[str(cid)] = disp.replace("\n", " ")[:160]
-        _AGY_HIST_CACHE = (mtime, prompts)
+        _AGY_HIST_CACHE = (signature, prompts)
         return prompts
     except OSError:
         return {}
@@ -72,25 +73,18 @@ def _find_presence_conv_id(pid: int) -> str:
 def _load_summaries(conv_ids: list[str]) -> dict[str, dict]:
     if not conv_ids:
         return {}
-    conn = open_sqlite_ro(AGY_DB)
-    if conn is None:
-        return {}
-    try:
-        placeholders = ",".join("?" for _ in conv_ids)
-        rows = conn.execute(
-            f"""
-            SELECT conversation_id, title, preview, step_count, last_modified_time,
-                   status, agent_name, parent_conversation_id, not_fully_idle, killed
-            FROM conversation_summaries
-            WHERE conversation_id IN ({placeholders})
-            """,
-            conv_ids,
-        ).fetchall()
-        return {str(r["conversation_id"]): dict(r) for r in rows}
-    except Exception:
-        return {}
-    finally:
-        conn.close()
+    placeholders = ",".join("?" for _ in conv_ids)
+    rows = query_foreign_db(
+        AGY_DB,
+        f"""
+        SELECT conversation_id, title, preview, step_count, last_modified_time,
+               status, agent_name, parent_conversation_id, not_fully_idle, killed
+        FROM conversation_summaries
+        WHERE conversation_id IN ({placeholders})
+        """,
+        tuple(sorted(conv_ids)),
+    )
+    return {str(r["conversation_id"]): r for r in rows}
 
 
 def collect_agy(pids: list[int]) -> list[AgentSession]:

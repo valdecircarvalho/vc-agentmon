@@ -118,7 +118,7 @@ def _read_codex(skip: set[str]) -> Iterator[dict]:
     for home_dir in sorted(Path.home().glob(".codex*")):
         if not home_dir.is_dir():
             continue
-        conn = open_sqlite_ro(home_dir / "state_5.sqlite")
+        conn = open_sqlite_ro(home_dir / "state_5.sqlite", timeout_s=5.0)
         if conn is None:
             continue
         account = _account_name(home_dir)
@@ -175,7 +175,7 @@ def _read_agy(skip: set[str]) -> Iterator[dict]:
         except OSError:
             pass
 
-    conn = open_sqlite_ro(AGY_DB)
+    conn = open_sqlite_ro(AGY_DB, timeout_s=5.0)
     if conn is None:
         return
     try:
@@ -213,7 +213,7 @@ def _read_agy(skip: set[str]) -> Iterator[dict]:
 
 
 def _read_opencode(skip: set[str]) -> Iterator[dict]:
-    conn = open_sqlite_ro(OPENCODE_DB)
+    conn = open_sqlite_ro(OPENCODE_DB, timeout_s=5.0)
     if conn is None:
         return
     try:

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import functools
 import json
+import os
+import threading
 import time
 from pathlib import Path
 
 from agent_top.collectors.proc_utils import (
     get_git_branch,
-    open_sqlite_ro,
+    query_foreign_db,
     read_direct_children,
     read_proc_cmdline,
     read_proc_cwd,
@@ -28,6 +31,18 @@ CODEX_RATE_LIMITS: dict[str, dict] = {}
 _QUOTA_SCAN_CACHE: dict[Path, float] = {}
 _QUOTA_LAST_SCAN_TS: float = 0.0
 
+# The collector thread and the HTTP threads share the state above.
+_STATE_LOCK = threading.RLock()
+
+
+def _synchronized(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _STATE_LOCK:
+            return fn(*args, **kwargs)
+
+    return wrapper
+
 
 def _newest_rollout_fast(sess_dir: Path) -> Path | None:
     """Walk only the newest YYYY/MM/DD directory instead of full rglob."""
@@ -38,20 +53,26 @@ def _newest_rollout_fast(sess_dir: Path) -> Path | None:
             for m in months[:2]:
                 days = sorted((d for d in m.iterdir() if d.is_dir()), reverse=True)
                 for day in days[:2]:
-                    files = sorted(day.glob("rollout-*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+                    with os.scandir(day) as it:
+                        files = [
+                            (e.stat().st_mtime, e.path)
+                            for e in it
+                            if e.name.startswith("rollout-") and e.name.endswith(".jsonl")
+                        ]
                     if files:
-                        return files[0]
+                        return Path(max(files)[1])
     except OSError:
         pass
     return None
 
 
+@_synchronized
 def refresh_all_codex_quotas() -> dict[str, dict]:
     """Scan all ~/.codex* homes' latest rollout file for rate_limits (30s TTL cache)."""
     global _QUOTA_LAST_SCAN_TS
     now = time.time()
     if (now - _QUOTA_LAST_SCAN_TS) < 30.0 and CODEX_RATE_LIMITS:
-        return CODEX_RATE_LIMITS
+        return {k: dict(v) for k, v in CODEX_RATE_LIMITS.items()}
     _QUOTA_LAST_SCAN_TS = now
 
     for home_dir in sorted(Path.home().glob(".codex*")):
@@ -72,7 +93,7 @@ def refresh_all_codex_quotas() -> dict[str, dict]:
             continue
         _QUOTA_SCAN_CACHE[newest] = mtime
         _parse_rollout_incremental(str(newest), account)
-    return CODEX_RATE_LIMITS
+    return {k: dict(v) for k, v in CODEX_RATE_LIMITS.items()}
 
 
 def _account_name(codex_home: Path) -> str:
@@ -85,27 +106,20 @@ def _account_name(codex_home: Path) -> str:
 
 
 def _load_recent_threads(codex_home: Path) -> list[dict]:
-    conn = open_sqlite_ro(codex_home / "state_5.sqlite")
-    if conn is None:
-        return []
-    try:
-        rows = conn.execute(
-            """
-            SELECT id, rollout_path, cwd, title, first_user_message, model, reasoning_effort,
-                   tokens_used, git_branch, created_at_ms, updated_at_ms, name
-            FROM threads
-            WHERE archived = 0
-            ORDER BY updated_at_ms DESC
-            LIMIT 100
-            """
-        ).fetchall()
-        return [dict(r) for r in rows]
-    except Exception:
-        return []
-    finally:
-        conn.close()
+    return query_foreign_db(
+        codex_home / "state_5.sqlite",
+        """
+        SELECT id, rollout_path, cwd, title, first_user_message, model, reasoning_effort,
+               tokens_used, git_branch, created_at_ms, updated_at_ms, name
+        FROM threads
+        WHERE archived = 0
+        ORDER BY updated_at_ms DESC
+        LIMIT 100
+        """,
+    )
 
 
+@_synchronized
 def _parse_rollout_incremental(rollout_path_str: str, account: str) -> dict:
     if not rollout_path_str:
         return {}

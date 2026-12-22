@@ -81,7 +81,7 @@ def read_recent_turns(session: AgentSession, limit: int = 12) -> list[tuple[str,
     if session.tool == "codex" and session.session_id:
         acct = session.account
         home = Path.home() / (".codex" if acct in ("", "default") else f".codex-{acct}")
-        conn = open_sqlite_ro(home / "state_5.sqlite")
+        conn = open_sqlite_ro(home / "state_5.sqlite", timeout_s=1.0)
         rpath_str = ""
         if conn:
             try:
@@ -125,7 +125,7 @@ def read_recent_turns(session: AgentSession, limit: int = 12) -> list[tuple[str,
             return turns[-limit:]
 
     if session.tool == "opencode" and session.session_id:
-        conn = open_sqlite_ro(OPENCODE_DB)
+        conn = open_sqlite_ro(OPENCODE_DB, timeout_s=1.0)
         if conn:
             try:
                 rows = conn.execute(
@@ -160,7 +160,7 @@ def read_recent_turns(session: AgentSession, limit: int = 12) -> list[tuple[str,
 
     if session.tool == "agy" and session.session_id:
         turns: list[tuple[str, str]] = []
-        conn = open_sqlite_ro(AGY_DB)
+        conn = open_sqlite_ro(AGY_DB, timeout_s=1.0)
         if conn:
             try:
                 row = conn.execute(

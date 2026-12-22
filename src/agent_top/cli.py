@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from agent_top.db import DEFAULT_DB_PATH, HistoryStore
@@ -30,10 +31,10 @@ def _print_list(sessions: list) -> None:
             str(s.pid),
             s.tty,
             s.status,
-            (s.last_action or "-")[:14],
-            s.name[:30],
-            (s.model or "-")[:18],
-            short_cwd(s.cwd),
+            escape((s.last_action or "-")[:14]),
+            escape(s.name[:30]),
+            escape((s.model or "-")[:18]),
+            escape(short_cwd(s.cwd)),
             in_disp,
             out_disp,
             ctx_disp,
@@ -64,9 +65,9 @@ def _print_history(db_path: Path) -> None:
         table.add_row(
             str(r["tool"]).upper(),
             str(r["pid"]),
-            str(r["name"])[:32],
-            (str(r["model"]) or "-")[:18],
-            short_cwd(str(r["cwd"])),
+            escape(str(r["name"])[:32]),
+            escape((str(r["model"]) or "-")[:18]),
+            escape(short_cwd(str(r["cwd"]))),
             f"{r['peak_cpu_pct']:.1f}%",
             f"{r['peak_mem_mb']:.0f}M",
             f"{r['tokens_total']:,}" if r["tokens_total"] else "-",

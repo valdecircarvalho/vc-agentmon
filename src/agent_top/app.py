@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
 import signal
-import sqlite3
 import time
 from datetime import datetime
 from pathlib import Path
@@ -13,6 +14,7 @@ from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
+from textual.markup import escape
 from textual.screen import ModalScreen
 from textual.widgets import DataTable, Footer, Header, Input, Static
 
@@ -20,10 +22,13 @@ from agent_top.collectors import AgentCollector
 from agent_top.collectors.claude import get_claude_quota
 from agent_top.collectors.codex import refresh_all_codex_quotas
 from agent_top.collectors.opencode import get_opencode_totals
-from agent_top.db import HistoryStore
+from agent_top.db import DEFAULT_DB_PATH
 from agent_top.fmt import fmt_num, fmt_tool_label, fmt_uptime, short_cwd
 from agent_top.models import AgentSession
+from agent_top.recorder import Recorder
 from agent_top.transcript import build_resume_command, read_recent_turns
+
+log = logging.getLogger(__name__)
 
 SPARK_CHARS = "▁▂▃▄▅▆▇█"
 
@@ -74,12 +79,17 @@ def _quota_bar_str(rem: int, width: int = 8) -> str:
     return f"[{color}]{'▰' * filled}{'▱' * (width - filled)} {rem}%[/]"
 
 
-def _format_quota_panel(sessions: list[AgentSession]) -> str:
+def _read_quotas() -> dict[str, dict]:
+    """Blocking: reads quota files and other tools' databases. Never call from a render."""
+    return {"claude": get_claude_quota(), "codex": refresh_all_codex_quotas(), "opencode": get_opencode_totals()}
+
+
+def _format_quota_panel(sessions: list[AgentSession], quotas: dict[str, dict]) -> str:
     lines: list[str] = []
 
     # Line 1: Claude + Codex accounts
     row1: list[str] = []
-    c_q = get_claude_quota()
+    c_q = quotas.get("claude") or {}
     if c_q:
         segs = []
         for w in ("5h", "7d"):
@@ -89,7 +99,7 @@ def _format_quota_panel(sessions: list[AgentSession]) -> str:
     else:
         row1.append(f"[{TOOL_COLORS['claude']}]Claude[/] [dim]aguardando turno statusline[/]")
 
-    codex_q = refresh_all_codex_quotas()
+    codex_q = quotas.get("codex") or {}
     for acct, info in sorted(codex_q.items()):
         segs = []
         for w in ("5h", "7d"):
@@ -103,7 +113,7 @@ def _format_quota_panel(sessions: list[AgentSession]) -> str:
     # Line 2: Agy + OpenCode
     agy_steps = sum(s.step_count for s in sessions if s.tool == "agy")
     agy_cnt = sum(1 for s in sessions if s.tool == "agy")
-    oc = get_opencode_totals()
+    oc = quotas.get("opencode") or {}
     oc_cost = float(oc.get("cost") or 0.0)
     oc_tok = fmt_num(int(oc.get("tokens") or 0))
     row2 = [
@@ -160,25 +170,32 @@ class ConversationModal(ModalScreen[None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="conv-dialog"):
             yield Static(
-                f"[bold cyan]{self.session.tool.upper()}[/] {self.session.name}  "
+                f"[bold cyan]{self.session.tool.upper()}[/] {escape(self.session.name)}  "
                 f"[dim](pid={self.session.pid} · Esc/q/v to close)[/]",
                 id="conv-header",
             )
             with VerticalScroll():
-                turns = read_recent_turns(self.session, limit=16)
-                role_colors = {
-                    "USER": "bold #58a6ff",
-                    "ASSISTANT": "bold #3fb950",
-                    "TOOL": "bold #d2a8ff",
-                    "TITLE": "bold cyan",
-                    "STATUS": "yellow",
-                    "PREVIEW": "white",
-                }
-                lines = [
-                    f"[{role_colors.get(role, 'white')}]{role:9s}[/] {text}"
-                    for role, text in turns
-                ]
-                yield Static("\n".join(lines))
+                yield Static("[dim]Loading…[/]", id="conv-body")
+
+    def on_mount(self) -> None:
+        self.run_worker(self._load_turns())
+
+    async def _load_turns(self) -> None:
+        try:
+            turns = await asyncio.to_thread(read_recent_turns, self.session, 16)
+        except Exception:
+            log.exception("could not read conversation")
+            turns = [("INFO", "Could not read this conversation (see the log).")]
+        role_colors = {
+            "USER": "bold #58a6ff",
+            "ASSISTANT": "bold #3fb950",
+            "TOOL": "bold #d2a8ff",
+            "TITLE": "bold cyan",
+            "STATUS": "yellow",
+            "PREVIEW": "white",
+        }
+        lines = [f"[{role_colors.get(role, 'white')}]{role:9s}[/] {escape(text)}" for role, text in turns]
+        self.query_one("#conv-body", Static).update("\n".join(lines))
 
     def action_copy_resume(self) -> None:
         cmd = build_resume_command(
@@ -186,7 +203,7 @@ class ConversationModal(ModalScreen[None]):
         )
         self.app.copy_to_clipboard(cmd)
         self.query_one("#conv-header", Static).update(
-            f"[bold green]Copied:[/] {cmd}  [dim](Esc/q/v to close)[/]"
+            f"[bold green]Copied:[/] {escape(cmd)}  [dim](Esc/q/v to close)[/]"
         )
 
 
@@ -259,7 +276,10 @@ class AgentTopApp(App[None]):
         super().__init__()
         self.interval = interval
         self.collector = AgentCollector()
-        self.store = HistoryStore(db_path) if db_path else HistoryStore()
+        self.recorder = Recorder(db_path or DEFAULT_DB_PATH, busy_timeout_ms=250)
+        self.store = self.recorder.store
+        self.quotas: dict[str, dict] = {}
+        self._collecting: bool = False
         self.sessions: list[AgentSession] = []
         self.visible_sessions: list[AgentSession] = []
         self._row_to_session: dict[str, AgentSession] = {}
@@ -271,7 +291,6 @@ class AgentTopApp(App[None]):
         self.only_wait: bool = False
         self.paused: bool = False
         self.search_query: str = ""
-        self._tick_count: int = 0
         self._kill_confirm: tuple[int, float] | None = None
         self._status_notice: str = ""
 
@@ -290,28 +309,40 @@ class AgentTopApp(App[None]):
         table.add_columns(
             "TOOL", "PID", "TTY", "STATE", "ACTION", "NAME / TASK", "MODEL", "CWD / BRANCH", "IN", "OUT", "CTX%", "UPTIME"
         )
+        table.focus()  # otherwise the hidden search box swallows the key bindings
         self.refresh_data()
-        self.set_interval(self.interval, self._on_timer)
+        self.set_interval(self.interval, self.refresh_data)
 
     def on_unmount(self) -> None:
-        self.store.close()
-
-    def _on_timer(self) -> None:
-        if not self.paused and not self.show_history:
-            self.refresh_data()
+        self.recorder.close()
 
     def refresh_data(self) -> None:
-        self._tick_count += 1
-        self.sessions = self.collector.collect()
-        # Sample metrics to SQLite every 4th tick (~10s), resilient to transient locks
+        """Start a collection unless one is still running: slow ticks are skipped, never queued."""
+        if not self._collecting:
+            self._collecting = True
+            self.run_worker(self._collect(), group="collect")
+
+    def _collect_blocking(self) -> tuple[list[AgentSession], dict[str, dict]]:
+        sessions = self.collector.collect()
+        self.recorder.tick(sessions)
+        return sessions, _read_quotas()
+
+    async def _collect(self) -> None:
+        """Collect and record off the UI thread. Pause and history only freeze the display."""
         try:
-            self.store.record_snapshot(self.sessions, sample_metrics=(self._tick_count % 4 == 1))
-        except sqlite3.OperationalError:
-            pass
-        self._render_all()
+            sessions, quotas = await asyncio.to_thread(self._collect_blocking)
+        except Exception:
+            log.exception("collection failed")
+            return
+        finally:
+            self._collecting = False
+        self.quotas = quotas
+        if not self.paused and not self.show_history:
+            self.sessions = sessions
+            self._render_all()
 
     def _filtered_sorted(self) -> list[AgentSession]:
-        items = self.sessions
+        items = list(self.sessions)
         if self.tool_filter != "all":
             items = [s for s in items if s.tool == self.tool_filter]
         if self.only_wait:
@@ -355,7 +386,7 @@ class AgentTopApp(App[None]):
         self._render_detail()
 
     def _render_quota(self) -> None:
-        self.query_one("#quota-bar", Static).update(_format_quota_panel(self.sessions))
+        self.query_one("#quota-bar", Static).update(_format_quota_panel(self.sessions, self.quotas))
 
     def _render_summary(self) -> None:
         counts = {"claude": 0, "codex": 0, "agy": 0, "opencode": 0}
@@ -371,13 +402,13 @@ class AgentTopApp(App[None]):
             total_tokens += s.tokens_total
 
         mode_lbl = "[bold magenta]HISTORY[/]" if self.show_history else ("[bold yellow]PAUSED[/]" if self.paused else "[bold green]LIVE[/]")
-        notice = f"  [bold yellow]{self._status_notice}[/]" if self._status_notice else ""
+        notice = f"  [bold yellow]{escape(self._status_notice)}[/]" if self._status_notice else ""
 
         wait_cnt = sum(1 for s in self.sessions if s.status == "WAIT")
         wait_seg = f"  [bold #f59e0b]WAIT:{wait_cnt}[/]" if wait_cnt else ""
         ctx_seg = f"  | [bold red]CTX>=75%:{hi_ctx}[/]" if hi_ctx else ""
         line1 = (
-            f"{mode_lbl}  "
+            f"{mode_lbl}{' [red]REC[/]' if self.recorder.recording else ''}  "
             f"[{TOOL_COLORS['claude']}]Claude:{counts['claude']}[/]  "
             f"[{TOOL_COLORS['codex']}]Codex:{counts['codex']}[/]  "
             f"[{TOOL_COLORS['agy']}]Agy:{counts['agy']}[/]  "
@@ -426,10 +457,10 @@ class AgentTopApp(App[None]):
                 str(s.pid),
                 s.tty,
                 Text(s.status, style=STATE_COLORS.get(s.status, "white")),
-                (s.last_action or "-")[:14],
-                s.name[:30],
-                (s.model or "-")[:18],
-                cwd_disp[:42],
+                Text((s.last_action or "-")[:14]),
+                Text(s.name[:30]),
+                Text((s.model or "-")[:18]),
+                Text(cwd_disp[:42]),
                 in_disp,
                 out_disp,
                 _fmt_ctx(s.context_pct),
@@ -460,10 +491,10 @@ class AgentTopApp(App[None]):
                 str(r["pid"]),
                 str(r["tty"]),
                 Text("EXITED", style="red"),
-                str(r["last_action"] or "-")[:14],
-                str(r["name"])[:30],
-                (str(r["model"]) or "-")[:18],
-                short_cwd(str(r["cwd"]))[:42],
+                Text(str(r["last_action"] or "-")[:14]),
+                Text(str(r["name"])[:30]),
+                Text((str(r["model"]) or "-")[:18]),
+                Text(short_cwd(str(r["cwd"]))[:42]),
                 fmt_num(int(r["tokens_in"] or 0)),
                 fmt_num(int(r["tokens_out"] or 0)),
                 _fmt_ctx(float(r["context_pct"] or 0.0)),
@@ -514,15 +545,15 @@ class AgentTopApp(App[None]):
         )
         acct_txt = f"  [dim]acct=[/]{s.account}" if s.account else ""
         ctx_txt = f"  [dim]ctx=[/]{s.context_pct:.1f}%" if s.context_pct else ""
-        act_txt = f"  [dim]action=[/]{s.last_action}" if s.last_action else ""
+        act_txt = f"  [dim]action=[/]{escape(s.last_action)}" if s.last_action else ""
         text = (
-            f"[bold]{s.tool.upper()}[/] [cyan]{s.name}[/]  "
+            f"[bold]{s.tool.upper()}[/] [cyan]{escape(s.name)}[/]  "
             f"[dim]pid=[/]{s.pid}  [dim]sid=[/]{s.session_id or '-'}{acct_txt}{ctx_txt}{act_txt}  "
             f"[dim]effort=[/]{s.effort or '-'}  [dim]tokens=[/]{tok_detail}\n"
-            f"[dim]cwd:[/] {s.cwd}  [dim]branch:[/] {s.git_branch or '-'}\n"
-            f"[dim]prompt:[/] {prompt}\n"
-            f"[dim]children({len(s.children)}):[/] {children_txt}\n"
-            f"[dim]cmd:[/] {s.cmdline}"
+            f"[dim]cwd:[/] {escape(s.cwd)}  [dim]branch:[/] {escape(s.git_branch or '-')}\n"
+            f"[dim]prompt:[/] {escape(prompt)}\n"
+            f"[dim]children({len(s.children)}):[/] {escape(children_txt)}\n"
+            f"[dim]cmd:[/] {escape(s.cmdline)}"
         )
         pane.update(text)
 
@@ -570,12 +601,9 @@ class AgentTopApp(App[None]):
         if s is not None:
             cmd = build_resume_command(s.tool, s.session_id, s.cwd, s.account)
         else:
-            try:
-                row = self.store.conn.execute("SELECT tool, session_id, cwd, account FROM sessions WHERE session_key = ?", (key,)).fetchone()
-                if row:
-                    cmd = build_resume_command(str(row["tool"]), str(row["session_id"]), str(row["cwd"]), str(row["account"] or ""))
-            except sqlite3.Error:
-                pass
+            row = self.store.get_session(key)
+            if row:
+                cmd = build_resume_command(row["tool"], row["session_id"], row["cwd"], row["account"] or "")
         if cmd:
             self.copy_to_clipboard(cmd)
             self._status_notice = f"Copied: {cmd}"
@@ -601,7 +629,7 @@ class AgentTopApp(App[None]):
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "search-input":
             self.search_query = event.value.strip()
-            self._render_all()
+            self._render_all()  # no I/O: quotas and sessions come from the last collection
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "search-input":

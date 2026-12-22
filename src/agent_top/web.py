@@ -3,23 +3,31 @@
 from __future__ import annotations
 
 import json
+import logging
 import signal
 import sqlite3
 import threading
 import time
-from datetime import datetime
+from collections.abc import Callable
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, urlparse
 
 from agent_top.collectors import AgentCollector
 from agent_top.collectors.claude import get_claude_quota
 from agent_top.collectors.codex import refresh_all_codex_quotas
 from agent_top.collectors.opencode import get_opencode_totals
 from agent_top.collectors.proc_utils import open_sqlite_ro
-from agent_top.db import DEFAULT_DB_PATH, HistoryStore
+from agent_top.db import DEFAULT_DB_PATH
+from agent_top.log import log_limited
 from agent_top.models import AgentSession
+from agent_top.recorder import Recorder
 from agent_top.transcript import build_resume_command, read_recent_turns
+
+log = logging.getLogger(__name__)
+
+STALE_AFTER_MS = 60_000
 
 
 def _model_rates(model: str) -> tuple[float, float, float]:
@@ -195,6 +203,8 @@ INDEX_HTML = """<!doctype html>
       </div>
     </div>
 
+    <div id="stale-banner" class="card b-orange" style="display:none;padding:10px 14px;font-weight:600;"></div>
+
     <!-- KPI ROW -->
     <div class="kpi-grid" id="kpi-row"></div>
 
@@ -282,7 +292,7 @@ INDEX_HTML = """<!doctype html>
 
 <script>
 let activeTab = 'overview', toolFilter = 'all', onlyWait = false, histPage = 0, histPageSize = 100, histTotal = 0;
-let liveRows = [], histRows = [], lastAn = {}, lastQ = {};
+let liveRows = [], histRows = [], lastAn = {}, lastQ = {}, collectorStale = false;
 let timelineChart = null, modelChart = null;
 
 function esc(s) { return String(s||'').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
@@ -292,15 +302,25 @@ function fmtDateTime(ms) {
   const d = new Date(ms);
   return d.toLocaleDateString([], {day:'2-digit', month:'2-digit'}) + ' ' + d.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', hour12:false});
 }
+async function getJson(url) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 10000);
+  try {
+    const r = await fetch(url, { signal: ctl.signal });
+    if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+    return await r.json();
+  } finally { clearTimeout(timer); }
+}
+async function loadHistory(offset) {
+  const res = await getJson(`/api/history?limit=${histPageSize}&offset=${offset}`);
+  histRows = res.sessions || [];
+  histTotal = res.total || 0;
+}
 function goHistoryPage(p) {
   const maxPage = Math.max(0, Math.ceil(histTotal / histPageSize) - 1);
   histPage = Math.max(0, Math.min(maxPage, p));
   const offset = histPage * histPageSize;
-  fetch(`/api/history?limit=${histPageSize}&offset=${offset}`).then(r => r.json()).then(res => {
-    histRows = res.sessions || [];
-    histTotal = res.total || histRows.length;
-    renderTable();
-  });
+  loadHistory(offset).then(renderTable).catch(e => console.error(e));
 }
 function fmtDur(ms) {
   let s = Math.max(0, Math.floor(ms/1000));
@@ -334,6 +354,7 @@ function switchTab(tab, el) {
   document.getElementById('view-table').classList.toggle('active', tab === 'live' || tab === 'history');
   document.getElementById('view-projects').classList.toggle('active', tab === 'projects');
   renderCurrentView();
+  if (tab === 'history') goHistoryPage(histPage);
 }
 function setTool(t, el) { toolFilter = t; document.querySelectorAll('#view-table .icon-btn').forEach(b => b.classList.remove('active')); el.classList.add('active'); renderTable(); }
 function toggleWait(el) { onlyWait = !onlyWait; el.classList.toggle('active', onlyWait); renderCurrentView(); }
@@ -593,7 +614,9 @@ async function openSession(encodedKey) {
   document.getElementById('modal-bg').classList.add('open');
   document.getElementById('modal-title').textContent = 'Loading...';
   document.getElementById('modal-body').innerHTML = '';
-  const data = await fetch(`/api/session/turns?key=${encodedKey}`).then(r => r.json());
+  let data;
+  try { data = await getJson(`/api/session/turns?key=${encodedKey}`); }
+  catch (e) { console.error(e); document.getElementById('modal-title').textContent = 'Failed to load session'; return; }
   const s = data.session || {};
   document.getElementById('modal-title').innerHTML = `<span style="color:var(--${esc(s.tool)})">${esc((s.tool||'').toUpperCase())}</span> ${esc(s.name || s.session_key)} <span style="color:var(--muted);font-weight:400">(pid=${s.pid||0})</span>`;
   let html = `<div style="display:flex;gap:8px;align-items:center;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:8px 12px;">
@@ -631,31 +654,43 @@ function fallbackCopy(txt, cb) {
 function closeModal() { document.getElementById('modal-bg').classList.remove('open'); }
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
 
+function renderStale(ageMs) {
+  collectorStale = ageMs === null || ageMs === undefined || ageMs > 60000;
+  const el = document.getElementById('stale-banner');
+  el.style.display = collectorStale ? 'block' : 'none';
+  el.textContent = ageMs ? `Collector stopped ${fmtDur(ageMs)} ago — live data may be outdated.` : 'Collector has not reported yet — live data may be outdated.';
+  document.getElementById('nav-live').style.opacity = collectorStale ? 0.4 : 1;
+}
+let refreshTimer = null, refreshing = false;
 async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
+  clearTimeout(refreshTimer);
   try {
-    const [liveRes, histRes, qRes, anRes] = await Promise.all([
-      fetch('/api/live').then(r => r.json()),
-      fetch(`/api/history?limit=${histPageSize}&offset=${histPage * histPageSize}`).then(r => r.json()),
-      fetch('/api/quotas').then(r => r.json()),
-      fetch('/api/analytics').then(r => r.json()),
+    const [liveRes, qRes, anRes] = await Promise.all([
+      getJson('/api/live'), getJson('/api/quotas'), getJson('/api/analytics'),
+      activeTab === 'history' ? loadHistory(histPage * histPageSize) : null,
     ]);
     liveRows = liveRes.sessions || [];
-    histRows = histRes.sessions || [];
-    histTotal = histRes.total || histRows.length;
     lastAn = anRes;
     lastQ = qRes;
     document.getElementById('nav-busy').textContent = liveRows.filter(s => s.status === 'BUSY').length;
     document.getElementById('nav-live').textContent = liveRows.length;
-    document.getElementById('nav-hist').textContent = histTotal;
+    document.getElementById('nav-hist').textContent = (anRes.summary || {}).exited_sessions || 0;
     document.getElementById('nav-proj').textContent = (anRes.by_project || []).length;
+    renderStale(liveRes.collector_age_ms);
     renderSidebarQuotas(qRes);
     renderKPIs(anRes);
     renderCurrentView();
     document.getElementById('updated').textContent = new Date().toLocaleTimeString([], {hour12:false});
   } catch (e) { console.error(e); }
+  finally {
+    refreshing = false;
+    if (!document.hidden) refreshTimer = setTimeout(refresh, 6000);
+  }
 }
+document.addEventListener('visibilitychange', () => { if (document.hidden) clearTimeout(refreshTimer); else refresh(); });
 refresh();
-setInterval(refresh, 6000);
 </script>
 </body>
 </html>
@@ -676,7 +711,7 @@ def _enrich_row(d: dict) -> dict:
 
 
 def _read_sessions_ro(db_path: Path, exited: bool = False, limit: int = 100, offset: int = 0) -> tuple[list[dict], int]:
-    conn = open_sqlite_ro(db_path)
+    conn = open_sqlite_ro(db_path, timeout_s=2.0)
     if conn is None:
         return [], 0
     try:
@@ -688,25 +723,58 @@ def _read_sessions_ro(db_path: Path, exited: bool = False, limit: int = 100, off
             (limit, offset),
         ).fetchall()
         return [_enrich_row(dict(r)) for r in rows], total
-    except sqlite3.OperationalError:
+    except sqlite3.Error as exc:
+        log_limited(log, logging.WARNING, "web-read", "dashboard query failed: %s", exc)
         return [], 0
     finally:
         conn.close()
 
 
-_ANALYTICS_CACHE: tuple[float, dict] = (0.0, {})
+def _collector_age_ms(db_path: Path) -> int | None:
+    """Milliseconds since the last recorded snapshot, or None if unknown."""
+    conn = open_sqlite_ro(db_path, timeout_s=2.0)
+    if conn is None:
+        return None
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = 'last_collect_ms'").fetchone()
+        return max(0, int(time.time() * 1000) - int(row[0])) if row else None
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+class _TtlCache:
+    """Caches one value; concurrent callers wait for a single computation instead of repeating it."""
+
+    def __init__(self, ttl_s: float) -> None:
+        self.ttl_s = ttl_s
+        self._lock = threading.Lock()
+        self._at = float("-inf")
+        self._value: dict = {}
+
+    def get(self, compute: Callable[[], dict]) -> dict:
+        with self._lock:
+            if time.monotonic() - self._at >= self.ttl_s:
+                value = compute()
+                if not value:  # failed: keep serving the last good value and retry on the next request
+                    return self._value
+                self._value, self._at = value, time.monotonic()
+            return self._value
 
 
 def _read_analytics_ro(db_path: Path) -> dict:
-    global _ANALYTICS_CACHE
-    now = time.time()
-    if (now - _ANALYTICS_CACHE[0]) < 10.0 and _ANALYTICS_CACHE[1]:
-        return _ANALYTICS_CACHE[1]
-    conn = open_sqlite_ro(db_path)
+    conn = open_sqlite_ro(db_path, timeout_s=2.0)
     if conn is None:
         return {}
     try:
-        all_rows = [dict(r) for r in conn.execute("SELECT * FROM sessions").fetchall()]
+        all_rows = [dict(r) for r in conn.execute(
+            """
+            SELECT cwd, model, tokens_in, tokens_out, tokens_cache, tokens_total,
+                   started_at_ms, last_seen_ms, ended_at_ms
+            FROM sessions
+            """
+        )]
         tot_in = sum(int(r.get("tokens_in") or 0) for r in all_rows)
         tot_out = sum(int(r.get("tokens_out") or 0) for r in all_rows)
         tot_cache = sum(int(r.get("tokens_cache") or 0) for r in all_rows)
@@ -745,7 +813,6 @@ def _read_analytics_ro(db_path: Path) -> dict:
                 de["cnt"] += 1
                 de["tokens"] += int(r.get("tokens_total") or 0)
 
-        from datetime import timedelta
         today = datetime.now().date()
         # Align to Sunday-start 53 weeks (full 12 months GitHub contributions graph)
         days_since_sun = (today.weekday() + 1) % 7
@@ -818,6 +885,7 @@ def _read_analytics_ro(db_path: Path) -> dict:
         res = {
             "summary": {
                 "total_sessions": len(all_rows),
+                "exited_sessions": sum(1 for r in all_rows if r["ended_at_ms"]),
                 "total_in": tot_in,
                 "total_out": tot_out,
                 "total_cache": tot_cache,
@@ -833,16 +901,16 @@ def _read_analytics_ro(db_path: Path) -> dict:
             "heatmap_7x24": heatmap_7x24,
             "heatmap_weeks": heatmap_weeks,
         }
-        _ANALYTICS_CACHE = (now, res)
         return res
-    except sqlite3.OperationalError:
-        return _ANALYTICS_CACHE[1] or {}
+    except sqlite3.Error as exc:
+        log_limited(log, logging.WARNING, "web-read", "dashboard query failed: %s", exc)
+        return {}
     finally:
         conn.close()
 
 
 def _read_session_turns_ro(db_path: Path, session_key: str) -> dict:
-    conn = open_sqlite_ro(db_path)
+    conn = open_sqlite_ro(db_path, timeout_s=2.0)
     if conn is None:
         return {"session": {}, "turns": []}
     try:
@@ -872,68 +940,99 @@ def _read_session_turns_ro(db_path: Path, session_key: str) -> dict:
         turns = read_recent_turns(sess, limit=24)
         resume_cmd = build_resume_command(d["tool"], d["session_id"], d["cwd"], d.get("account", ""))
         return {"session": d, "turns": turns, "resume_cmd": resume_cmd}
-    except sqlite3.OperationalError:
+    except sqlite3.Error as exc:
+        log_limited(log, logging.WARNING, "web-read", "dashboard query failed: %s", exc)
         return {"session": {}, "turns": []}
     finally:
         conn.close()
 
 
+def _int_param(qs: dict[str, list[str]], name: str, default: int, low: int, high: int) -> int:
+    try:
+        return max(low, min(high, int(qs.get(name, [str(default)])[0])))
+    except ValueError:
+        return default
+
+
 def _make_handler(db_path: Path):
+    analytics = _TtlCache(30.0)
+    quotas = _TtlCache(15.0)
+
+    def read_quotas() -> dict:
+        return {
+            "claude": get_claude_quota(),
+            "codex": refresh_all_codex_quotas(),
+            "opencode": get_opencode_totals(),
+        }
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:
             return
 
-        def _send_json(self, payload: dict) -> None:
-            body = json.dumps(payload).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+        def _send(self, body: bytes, content_type: str, status: int = 200) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_json(self, payload: dict, status: int = 200) -> None:
+            self._send(json.dumps(payload).encode("utf-8"), "application/json; charset=utf-8", status)
+
         def do_GET(self) -> None:
+            try:
+                self._route()
+            except ConnectionError:
+                pass  # the browser went away
+            except Exception:
+                log.exception("request failed: %s", urlparse(self.path).path)
+                try:
+                    self._send_json({"error": "internal"}, status=500)
+                except ConnectionError:
+                    pass
+
+        def _route(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
+            qs = parse_qs(parsed.query)
             if path in ("/", "/index.html"):
-                body = INDEX_HTML.encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._send(INDEX_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            elif path == "/healthz":
+                age = _collector_age_ms(db_path)
+                ok = age is not None and age < STALE_AFTER_MS
+                self._send_json({"ok": ok, "collector_age_ms": age}, status=200 if ok else 503)
             elif path == "/api/live":
                 rows, total = _read_sessions_ro(db_path, exited=False, limit=300)
-                self._send_json({"sessions": rows, "total": total})
+                self._send_json({"sessions": rows, "total": total, "collector_age_ms": _collector_age_ms(db_path)})
             elif path == "/api/history":
-                qs = parse_qs(parsed.query)
-                try:
-                    lim = max(10, min(1000, int(qs.get("limit", ["100"])[0])))
-                except ValueError:
-                    lim = 100
-                try:
-                    off = max(0, int(qs.get("offset", ["0"])[0]))
-                except ValueError:
-                    off = 0
+                lim = _int_param(qs, "limit", 100, 10, 1000)
+                off = _int_param(qs, "offset", 0, 0, 2**31)
                 rows, total = _read_sessions_ro(db_path, exited=True, limit=lim, offset=off)
                 self._send_json({"sessions": rows, "total": total})
             elif path == "/api/analytics":
-                self._send_json(_read_analytics_ro(db_path))
+                self._send_json(analytics.get(lambda: _read_analytics_ro(db_path)))
             elif path == "/api/session/turns":
-                qs = parse_qs(parsed.query)
-                key = unquote(qs.get("key", [""])[0])
-                self._send_json(_read_session_turns_ro(db_path, key))
+                self._send_json(_read_session_turns_ro(db_path, qs.get("key", [""])[0]))
             elif path == "/api/quotas":
-                self._send_json(
-                    {
-                        "claude": get_claude_quota(),
-                        "codex": refresh_all_codex_quotas(),
-                        "opencode": get_opencode_totals(),
-                    }
-                )
+                self._send_json(quotas.get(read_quotas))
             else:
                 self.send_error(404)
 
     return Handler
+
+
+def collect_forever(recorder: Recorder, collector: AgentCollector, interval: float, stop: threading.Event) -> None:
+    """Collect until stopped. No failure ends the loop; repeated ones slow it down (max 60s)."""
+    failures = 0
+    while not stop.is_set():
+        try:
+            ok = recorder.tick(collector.collect())
+        except Exception:
+            ok = False
+            log.exception("collection failed")
+        failures = 0 if ok else failures + 1
+        backoff = 2 ** min(failures - 4, 6) if failures >= 5 else 1
+        stop.wait(max(interval, min(60.0, interval * backoff)))
 
 
 def run_web_server(
@@ -945,26 +1044,16 @@ def run_web_server(
     """Run HTTP dashboard server, optionally with a background collector thread (--serve)."""
     resolved_db = db_path or DEFAULT_DB_PATH
     stop_event = threading.Event()
-
-    def _collector_loop() -> None:
-        collector = AgentCollector()
-        store = HistoryStore(resolved_db)
-        try:
-            while not stop_event.is_set():
-                sessions = collector.collect()
-                try:
-                    store.record_snapshot(sessions, sample_metrics=True)
-                except sqlite3.OperationalError:
-                    pass
-                stop_event.wait(collect_interval or 10.0)
-        finally:
-            store.close()
+    server = ThreadingHTTPServer((host, port), _make_handler(resolved_db))
+    recorder: Recorder | None = None
+    worker: threading.Thread | None = None
 
     if collect_interval is not None:
-        t = threading.Thread(target=_collector_loop, daemon=True)
-        t.start()
-
-    server = ThreadingHTTPServer((host, port), _make_handler(resolved_db))
+        recorder = Recorder(resolved_db, busy_timeout_ms=5000)
+        worker = threading.Thread(
+            target=collect_forever, args=(recorder, AgentCollector(), collect_interval, stop_event), daemon=True
+        )
+        worker.start()
 
     def _shutdown(signum, frame) -> None:
         stop_event.set()
@@ -972,9 +1061,13 @@ def run_web_server(
 
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
+    log.info("listening on http://%s:%d", host, port)
 
     try:
         server.serve_forever()
     finally:
         stop_event.set()
         server.server_close()
+        if worker and recorder:
+            worker.join(timeout=10)
+            recorder.close()

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from agent_top.collectors.proc_utils import (
     get_git_branch,
-    open_sqlite_ro,
+    query_foreign_db,
     read_direct_children,
     read_proc_cmdline,
     read_proc_cwd,
@@ -21,49 +21,35 @@ OPENCODE_DB = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")
 
 
 def get_opencode_totals() -> dict[str, float | int]:
-    """Return total cost and tokens from OpenCode session_v2."""
-    conn = open_sqlite_ro(OPENCODE_DB)
-    if conn is None:
-        return {}
-    try:
-        row = conn.execute(
-            """
-            SELECT COUNT(*) AS cnt,
-                   COALESCE(SUM(cost), 0.0) AS cost,
-                   COALESCE(SUM(tokens_input + tokens_output), 0) AS tokens
-            FROM session_v2
-            WHERE time_archived IS NULL
-            """
-        ).fetchone()
-        return dict(row) if row else {}
-    except Exception:
-        return {}
-    finally:
-        conn.close()
+    """Return total cost and tokens from OpenCode session_v2 (at most one query every 30s)."""
+    rows = query_foreign_db(
+        OPENCODE_DB,
+        """
+        SELECT COUNT(*) AS cnt,
+               COALESCE(SUM(cost), 0.0) AS cost,
+               COALESCE(SUM(tokens_input + tokens_output), 0) AS tokens
+        FROM session_v2
+        WHERE time_archived IS NULL
+        """,
+        min_age_s=30.0,
+    )
+    return dict(rows[0]) if rows else {}
 
 
 def _load_active_sessions() -> list[dict]:
-    conn = open_sqlite_ro(OPENCODE_DB)
-    if conn is None:
-        return []
-    try:
-        rows = conn.execute(
-            """
-            SELECT id, parent_id, directory, title, agent, model, cost,
-                   tokens_input, tokens_output, tokens_reasoning,
-                   tokens_cache_read, tokens_cache_write,
-                   time_created, time_updated, time_busy, time_idle, time_compacting
-            FROM session_v2
-            WHERE time_archived IS NULL
-            ORDER BY time_updated DESC
-            LIMIT 10
-            """
-        ).fetchall()
-        return [dict(r) for r in rows]
-    except Exception:
-        return []
-    finally:
-        conn.close()
+    return query_foreign_db(
+        OPENCODE_DB,
+        """
+        SELECT id, parent_id, directory, title, agent, model, cost,
+               tokens_input, tokens_output, tokens_reasoning,
+               tokens_cache_read, tokens_cache_write,
+               time_created, time_updated, time_busy, time_idle, time_compacting
+        FROM session_v2
+        WHERE time_archived IS NULL
+        ORDER BY time_updated DESC
+        LIMIT 50
+        """,
+    )
 
 
 def collect_opencode(pids: list[int]) -> list[AgentSession]:
