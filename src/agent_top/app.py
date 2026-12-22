@@ -19,12 +19,10 @@ from textual.screen import ModalScreen
 from textual.widgets import DataTable, Footer, Header, Input, Static
 
 from agent_top.collectors import AgentCollector
-from agent_top.collectors.claude import get_claude_quota
-from agent_top.collectors.codex import refresh_all_codex_quotas
-from agent_top.collectors.opencode import get_opencode_totals
-from agent_top.db import DEFAULT_DB_PATH
+from agent_top.db import DEFAULT_DB_PATH, session_from_row
 from agent_top.fmt import fmt_num, fmt_tool_label, fmt_uptime, short_cwd
 from agent_top.models import AgentSession
+from agent_top.quotas import read_quotas
 from agent_top.recorder import Recorder
 from agent_top.transcript import build_resume_command, read_recent_turns
 
@@ -48,7 +46,12 @@ STATE_COLORS = {
     "EXITED": "red",
 }
 
-SORT_MODES = ["state", "tokens", "ctx", "uptime", "tool"]
+SORT_MODES = ["state", "tokens", "ctx", "cpu", "uptime", "tool"]
+
+COLUMNS = (
+    "TOOL", "PID", "TTY", "STATE", "ACTION", "NAME / TASK", "MODEL", "CWD / BRANCH",
+    "IN", "OUT", "CTX%", "CPU", "MEM", "UPTIME",
+)  # fmt: skip
 
 
 def _fmt_ctx(pct: float) -> Text:
@@ -77,11 +80,6 @@ def _quota_bar_str(rem: int, width: int = 8) -> str:
     filled = max(0, min(width, round(width * rem / 100)))
     color = "red" if rem < 20 else ("yellow" if rem < 50 else "green")
     return f"[{color}]{'▰' * filled}{'▱' * (width - filled)} {rem}%[/]"
-
-
-def _read_quotas() -> dict[str, dict]:
-    """Blocking: reads quota files and other tools' databases. Never call from a render."""
-    return {"claude": get_claude_quota(), "codex": refresh_all_codex_quotas(), "opencode": get_opencode_totals()}
 
 
 def _format_quota_panel(sessions: list[AgentSession], quotas: dict[str, dict]) -> str:
@@ -283,6 +281,7 @@ class AgentTopApp(App[None]):
         self.sessions: list[AgentSession] = []
         self.visible_sessions: list[AgentSession] = []
         self._row_to_session: dict[str, AgentSession] = {}
+        self._shown_cells: dict[str, list[Text]] = {}
         self.tool_filter: str = "all"
         self.sort_idx: int = 0
         self.show_daemons: bool = True
@@ -306,9 +305,8 @@ class AgentTopApp(App[None]):
 
     def on_mount(self) -> None:
         table = self.query_one("#main-table", DataTable)
-        table.add_columns(
-            "TOOL", "PID", "TTY", "STATE", "ACTION", "NAME / TASK", "MODEL", "CWD / BRANCH", "IN", "OUT", "CTX%", "UPTIME"
-        )
+        for column in COLUMNS:
+            table.add_column(column, key=column)
         table.focus()  # otherwise the hidden search box swallows the key bindings
         self.refresh_data()
         self.set_interval(self.interval, self.refresh_data)
@@ -325,7 +323,7 @@ class AgentTopApp(App[None]):
     def _collect_blocking(self) -> tuple[list[AgentSession], dict[str, dict]]:
         sessions = self.collector.collect()
         self.recorder.tick(sessions)
-        return sessions, _read_quotas()
+        return sessions, read_quotas()
 
     async def _collect(self) -> None:
         """Collect and record off the UI thread. Pause and history only freeze the display."""
@@ -368,6 +366,8 @@ class AgentTopApp(App[None]):
             items.sort(key=lambda s: (state_rank.get(s.status, 9), -s.tokens_total))
         elif mode == "ctx":
             items.sort(key=lambda s: (s.context_pct, s.tokens_total), reverse=True)
+        elif mode == "cpu":
+            items.sort(key=lambda s: s.cpu_pct, reverse=True)
         elif mode == "uptime":
             items.sort(key=lambda s: s.uptime_sec, reverse=True)
         elif mode == "tokens":
@@ -429,78 +429,57 @@ class AgentTopApp(App[None]):
         self.query_one("#summary-bar", Static).update(f"{line1}\n{line2}")
 
     def _render_live_table(self) -> None:
-        table = self.query_one("#main-table", DataTable)
-        selected_key = self._current_row_key()
-
         self.visible_sessions = self._filtered_sorted()
-        self._row_to_session.clear()
-        table.clear()
-
-        seen_keys: set[str] = set()
-        ordered_keys: list[str] = []
-        for idx, s in enumerate(self.visible_sessions):
-            row_key = s.session_key
-            if row_key in seen_keys:
-                row_key = f"{s.session_key}:{s.pid}:{idx}"
-            seen_keys.add(row_key)
-            ordered_keys.append(row_key)
-            self._row_to_session[row_key] = s
-
-            cwd_disp = short_cwd(s.cwd)
-            if s.git_branch:
-                cwd_disp = f"{cwd_disp} ({s.git_branch[:14]})"
-            in_disp = f"{s.step_count}st" if (s.tool == "agy" and s.step_count) else fmt_num(s.tokens_in)
-            out_disp = "-" if s.tool == "agy" else fmt_num(s.tokens_out)
-
-            table.add_row(
-                Text(fmt_tool_label(s), style=TOOL_COLORS.get(s.tool, "white")),
-                str(s.pid),
-                s.tty,
-                Text(s.status, style=STATE_COLORS.get(s.status, "white")),
-                Text((s.last_action or "-")[:14]),
-                Text(s.name[:30]),
-                Text((s.model or "-")[:18]),
-                Text(cwd_disp[:42]),
-                in_disp,
-                out_disp,
-                _fmt_ctx(s.context_pct),
-                fmt_uptime(s.uptime_sec),
-                key=row_key,
-            )
-
-        if selected_key and ordered_keys:
-            for idx, rk in enumerate(ordered_keys):
-                if rk == selected_key:
-                    table.move_cursor(row=idx)
-                    break
+        self._fill_table(self.visible_sessions)
 
     def _render_history_table(self) -> None:
+        tool = "" if self.tool_filter == "all" else self.tool_filter
+        rows = self.store.get_recent_history(limit=80, tool=tool, query=self.search_query)
+        self._fill_table([session_from_row(r) for r in rows])
+
+    def _cells(self, s: AgentSession) -> list[Text]:
+        cwd = short_cwd(s.cwd)
+        if s.git_branch:
+            cwd = f"{cwd} ({s.git_branch[:14]})"
+        cpu = f"{s.cpu_pct:.0f}%" if s.cpu_pct else "-"
+        if s.cpu_history:
+            cpu = f"{cpu:>4} {_fmt_spark(s.cpu_history)}"
+        return [
+            Text(fmt_tool_label(s), style=TOOL_COLORS.get(s.tool, "white")),
+            Text(str(s.pid)),
+            Text(s.tty),
+            Text(s.status, style=STATE_COLORS.get(s.status, "white")),
+            Text((s.last_action or "-")[:14]),
+            Text(s.name[:30]),
+            Text((s.model or "-")[:18]),
+            Text(cwd[:42]),
+            Text(f"{s.step_count}st" if s.tool == "agy" and s.step_count else fmt_num(s.tokens_in)),
+            Text("-" if s.tool == "agy" else fmt_num(s.tokens_out)),
+            _fmt_ctx(s.context_pct),
+            Text(cpu),
+            Text(f"{s.mem_mb:.0f}M" if s.mem_mb else "-"),
+            Text(fmt_uptime(s.uptime_sec)),
+        ]
+
+    def _fill_table(self, sessions: list[AgentSession]) -> None:
+        """Update changed cells in place; rebuild only when the rows or their order change."""
         table = self.query_one("#main-table", DataTable)
-        self._row_to_session.clear()
-        table.clear()
-        rows = self.store.get_recent_history(limit=80)
-        seen_keys: set[str] = set()
-        for idx, r in enumerate(rows):
-            dur = max(0.0, (r["ended_at_ms"] - r["started_at_ms"]) / 1000.0)
-            rk = str(r["session_key"])
-            if rk in seen_keys:
-                rk = f"{rk}:{idx}"
-            seen_keys.add(rk)
-            table.add_row(
-                Text(str(r["tool"]).upper(), style=TOOL_COLORS.get(r["tool"], "white")),
-                str(r["pid"]),
-                str(r["tty"]),
-                Text("EXITED", style="red"),
-                Text(str(r["last_action"] or "-")[:14]),
-                Text(str(r["name"])[:30]),
-                Text((str(r["model"]) or "-")[:18]),
-                Text(short_cwd(str(r["cwd"]))[:42]),
-                fmt_num(int(r["tokens_in"] or 0)),
-                fmt_num(int(r["tokens_out"] or 0)),
-                _fmt_ctx(float(r["context_pct"] or 0.0)),
-                fmt_uptime(dur),
-                key=rk,
-            )
+        by_key = {s.session_key: s for s in sessions}
+        cells = {key: self._cells(s) for key, s in by_key.items()}
+        if list(cells) == list(self._shown_cells):
+            for key, row in cells.items():
+                for column, new, old in zip(COLUMNS, row, self._shown_cells[key], strict=True):
+                    if (new.plain, new.style) != (old.plain, old.style):
+                        table.update_cell(key, column, new, update_width=True)
+        else:
+            selected = self._current_row_key()
+            table.clear()
+            for key, row in cells.items():
+                table.add_row(*row, key=key)
+            if selected in cells:
+                table.move_cursor(row=list(cells).index(selected))
+        self._row_to_session = by_key
+        self._shown_cells = cells
 
     def _current_row_key(self) -> str | None:
         table = self.query_one("#main-table", DataTable)
@@ -589,25 +568,17 @@ class AgentTopApp(App[None]):
 
     def action_view_conversation(self) -> None:
         s = self._selected_session()
-        if s is not None and not self.show_history:
+        if s is not None:
             self.push_screen(ConversationModal(s))
 
     def action_copy_resume_selected(self) -> None:
-        key = self._current_row_key()
-        if not key:
-            return
-        cmd = ""
         s = self._selected_session()
-        if s is not None:
-            cmd = build_resume_command(s.tool, s.session_id, s.cwd, s.account)
-        else:
-            row = self.store.get_session(key)
-            if row:
-                cmd = build_resume_command(row["tool"], row["session_id"], row["cwd"], row["account"] or "")
-        if cmd:
-            self.copy_to_clipboard(cmd)
-            self._status_notice = f"Copied: {cmd}"
-            self._render_summary()
+        if s is None:
+            return
+        cmd = build_resume_command(s.tool, s.session_id, s.cwd, s.account)
+        self.copy_to_clipboard(cmd)
+        self._status_notice = f"Copied: {cmd}"
+        self._render_summary()
 
     def action_toggle_pause(self) -> None:
         self.paused = not self.paused

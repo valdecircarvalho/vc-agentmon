@@ -8,22 +8,20 @@ import signal
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from agent_top.collectors import AgentCollector
-from agent_top.collectors.claude import get_claude_quota
-from agent_top.collectors.codex import refresh_all_codex_quotas
-from agent_top.collectors.opencode import get_opencode_totals
 from agent_top.collectors.proc_utils import open_sqlite_ro
-from agent_top.db import DEFAULT_DB_PATH
+from agent_top.db import DEFAULT_DB_PATH, history_filter, session_from_row
 from agent_top.log import log_limited
-from agent_top.models import AgentSession
 from agent_top.pricing import estimate_cost
+from agent_top.quotas import read_quotas
 from agent_top.recorder import Recorder
+from agent_top.sdnotify import sd_notify
 from agent_top.transcript import build_resume_command, read_recent_turns
 
 log = logging.getLogger(__name__)
@@ -179,7 +177,7 @@ INDEX_HTML = """<!doctype html>
     <div class="topbar">
       <h1 id="page-title">Fleet Performance</h1>
       <div class="topbar-right">
-        <input id="search" class="search-box" placeholder="Search task, prompt, project..." oninput="renderCurrentView()">
+        <input id="search" class="search-box" placeholder="Search task, prompt, project..." oninput="onSearch()">
         <button class="icon-btn" id="btn-wait" onclick="toggleWait(this)">WAIT only</button>
         <button class="icon-btn" onclick="document.body.classList.toggle('dark')">Theme</button>
         <span id="updated" class="num" style="color:var(--muted);font-size:12px;"></span>
@@ -217,6 +215,11 @@ INDEX_HTML = """<!doctype html>
         </div>
       </div>
 
+      <div class="card">
+        <div class="card-title">Estimated Cost per Day <span>Last 30 days, by session start</span></div>
+        <div style="height:180px;"><canvas id="chart-cost"></canvas></div>
+      </div>
+
       <div class="grid-2">
         <div class="card">
           <div class="card-title">Top Projects <span>Tokens &amp; sessions</span></div>
@@ -245,7 +248,7 @@ INDEX_HTML = """<!doctype html>
       </div>
       <div class="card" style="padding:0;overflow-x:auto;">
         <table>
-          <thead><tr id="table-head"><th>Runtime</th><th>Status</th><th>Action</th><th>Task / Session</th><th>Prompt</th><th>Model</th><th>Project</th><th>In</th><th>Out</th><th>Ctx%</th><th>Est $</th><th>Uptime</th></tr></thead>
+          <thead><tr id="table-head"><th>Runtime</th><th>Status</th><th>Action</th><th>Task / Session</th><th>Prompt</th><th>Model</th><th>Project</th><th>In</th><th>Out</th><th>Ctx%</th><th>CPU</th><th>Mem</th><th>Est $</th><th>Uptime</th></tr></thead>
           <tbody id="tbody" class="num"></tbody>
         </table>
       </div>
@@ -276,7 +279,7 @@ INDEX_HTML = """<!doctype html>
 <script>
 let activeTab = 'overview', toolFilter = 'all', onlyWait = false, histPage = 0, histPageSize = 100, histTotal = 0;
 let liveRows = [], histRows = [], lastAn = {}, lastQ = {}, collectorStale = false;
-let timelineChart = null, modelChart = null;
+let timelineChart = null, modelChart = null, costChart = null;
 
 function esc(s) { return String(s||'').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 function fmtNum(n) { if (!n) return '-'; if (n >= 1e9) return (n/1e9).toFixed(2)+'B'; if (n >= 1e6) return (n/1e6).toFixed(1)+'M'; if (n >= 1e3) return (n/1e3).toFixed(1)+'k'; return String(n); }
@@ -284,6 +287,12 @@ function fmtDateTime(ms) {
   if (!ms) return '-';
   const d = new Date(ms);
   return d.toLocaleDateString([], {day:'2-digit', month:'2-digit'}) + ' ' + d.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', hour12:false});
+}
+let histSeq = 0, searchTimer = null;
+function onSearch() {
+  if (activeTab !== 'history') { renderCurrentView(); return; }
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => goHistoryPage(0), 300);
 }
 async function getJson(url) {
   const ctl = new AbortController();
@@ -295,7 +304,13 @@ async function getJson(url) {
   } finally { clearTimeout(timer); }
 }
 async function loadHistory(offset) {
-  const res = await getJson(`/api/history?limit=${histPageSize}&offset=${offset}`);
+  const params = new URLSearchParams({ limit: histPageSize, offset });
+  const q = document.getElementById('search').value.trim();
+  if (q) params.set('q', q);
+  if (toolFilter !== 'all') params.set('tool', toolFilter);
+  const seq = ++histSeq;
+  const res = await getJson(`/api/history?${params}`);
+  if (seq !== histSeq) return;  // a newer request superseded this one
   histRows = res.sessions || [];
   histTotal = res.total || 0;
 }
@@ -339,7 +354,7 @@ function switchTab(tab, el) {
   renderCurrentView();
   if (tab === 'history') goHistoryPage(histPage);
 }
-function setTool(t, el) { toolFilter = t; document.querySelectorAll('#view-table .icon-btn').forEach(b => b.classList.remove('active')); el.classList.add('active'); renderTable(); }
+function setTool(t, el) { toolFilter = t; document.querySelectorAll('#view-table .icon-btn').forEach(b => b.classList.remove('active')); el.classList.add('active'); if (activeTab === 'history') goHistoryPage(0); else renderTable(); }
 function toggleWait(el) { onlyWait = !onlyWait; el.classList.toggle('active', onlyWait); renderCurrentView(); }
 
 function semiGaugeSvg(pct, color) {
@@ -512,6 +527,23 @@ function renderOverview(an, q) {
     }
   }
 
+  // 4b. Cost per day
+  const byDay = an.by_day || [];
+  if (window.Chart && byDay.length) {
+    const cLabels = byDay.map(d => d.date.slice(8) + '/' + d.date.slice(5, 7)), cData = byDay.map(d => d.cost_usd);
+    if (!costChart) {
+      costChart = new Chart(document.getElementById('chart-cost'), {
+        type: 'bar',
+        data: { labels: cLabels, datasets: [{ label: 'USD', data: cData, backgroundColor: '#2563eb', borderRadius: 3 }] },
+        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { display: false }, ticks: { maxTicksLimit: 10 } }, y: { beginAtZero: true, grid: { color: 'rgba(148,163,184,0.15)' } } } }
+      });
+    } else {
+      costChart.data.labels = cLabels;
+      costChart.data.datasets[0].data = cData;
+      costChart.update('none');
+    }
+  }
+
   // 5. Top Projects table + Attention table
   const projs = an.by_project || [];
   const maxP = Math.max(1, ...projs.map(p => p.tokens || p.cnt));
@@ -543,13 +575,14 @@ function renderTable() {
     document.getElementById('btn-next-hist').disabled = (histPage + 1) >= totalPages;
   }
   document.getElementById('table-head').innerHTML = showHist
-    ? `<th>Runtime</th><th>Started</th><th>Status</th><th>Action</th><th>Task / Session</th><th>Prompt</th><th>Model</th><th>Project</th><th>In</th><th>Out</th><th>Ctx%</th><th>Est $</th><th>Uptime</th>`
-    : `<th>Runtime</th><th>Status</th><th>Action</th><th>Task / Session</th><th>Prompt</th><th>Model</th><th>Project</th><th>In</th><th>Out</th><th>Ctx%</th><th>Est $</th><th>Uptime</th>`;
+    ? `<th>Runtime</th><th>Started</th><th>Status</th><th>Action</th><th>Task / Session</th><th>Prompt</th><th>Model</th><th>Project</th><th>In</th><th>Out</th><th>Ctx%</th><th>CPU</th><th>Mem</th><th>Est $</th><th>Uptime</th>`
+    : `<th>Runtime</th><th>Status</th><th>Action</th><th>Task / Session</th><th>Prompt</th><th>Model</th><th>Project</th><th>In</th><th>Out</th><th>Ctx%</th><th>CPU</th><th>Mem</th><th>Est $</th><th>Uptime</th>`;
 
   const q = document.getElementById('search').value.toLowerCase();
   const rows = (showHist ? histRows : liveRows).filter(r => {
+    if (showHist) return true;  // filtered by the server
     if (toolFilter !== 'all' && r.tool !== toolFilter) return false;
-    if (!showHist && onlyWait && r.status !== 'WAIT') return false;
+    if (onlyWait && r.status !== 'WAIT') return false;
     if (q && !(`${r.name} ${r.prompt_preview} ${r.project} ${r.model} ${r.cwd}`.toLowerCase().includes(q))) return false;
     return true;
   });
@@ -560,6 +593,7 @@ function renderTable() {
     const inVal = (r.tool === 'agy' && r.step_count) ? `${r.step_count}st` : fmtNum(r.tokens_in);
     const outVal = r.tool === 'agy' ? '-' : fmtNum(r.tokens_out);
     const ctxVal = r.context_pct ? `${Math.round(r.context_pct)}%` : '-';
+    const cpu = showHist ? r.peak_cpu_pct : r.cur_cpu_pct, mem = showHist ? r.peak_mem_mb : r.cur_mem_mb;
     const dtCol = showHist ? `<td style="color:var(--muted)">${fmtDateTime(r.started_at_ms || r.last_seen_ms)}</td>` : '';
     return `<tr onclick="openSession('${encodeURIComponent(r.session_key)}')">
       <td style="font-weight:600;color:var(--${esc(r.tool)})">${esc(toolLbl)}</td>
@@ -572,6 +606,8 @@ function renderTable() {
       <td>${esc(r.project || '-')}</td>
       <td>${inVal}</td><td>${outVal}</td>
       <td>${ctxVal}</td>
+      <td title="${showHist ? 'peak' : 'current, updated every minute'}">${cpu ? cpu.toFixed(1)+'%' : '-'}</td>
+      <td>${mem ? Math.round(mem)+'M' : '-'}</td>
       <td>${r.est_cost_usd ? '$'+r.est_cost_usd.toFixed(2) : '-'}</td>
       <td>${fmtDur(dur)}</td>
     </tr>`;
@@ -688,17 +724,17 @@ def _enrich_row(d: dict) -> dict:
     return d
 
 
-def _read_sessions_ro(db_path: Path, exited: bool = False, limit: int = 100, offset: int = 0) -> tuple[list[dict], int]:
+def _read_sessions_ro(
+    db_path: Path, where: str, params: Sequence[str | int] = (), order: str = "last_seen_ms DESC", limit: int = 100, offset: int = 0
+) -> tuple[list[dict], int]:
     conn = open_sqlite_ro(db_path, timeout_s=2.0)
     if conn is None:
         return [], 0
     try:
-        cond = "ended_at_ms > 0" if exited else "ended_at_ms = 0"
-        order = "last_seen_ms DESC" if exited else "tokens_total DESC"
-        total = int(conn.execute(f"SELECT COUNT(*) FROM sessions WHERE {cond}").fetchone()[0])
+        total = int(conn.execute(f"SELECT COUNT(*) FROM sessions WHERE {where}", params).fetchone()[0])
         rows = conn.execute(
-            f"SELECT * FROM sessions WHERE {cond} ORDER BY {order} LIMIT ? OFFSET ?",
-            (limit, offset),
+            f"SELECT * FROM sessions WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
+            (*params, limit, offset),
         ).fetchall()
         return [_enrich_row(dict(r)) for r in rows], total
     except sqlite3.Error as exc:
@@ -782,9 +818,10 @@ def _read_analytics_ro(db_path: Path) -> dict:
                 dt = datetime.fromtimestamp(st_ms / 1000.0)
                 heatmap_7x24[dt.weekday()][dt.hour] += 1
                 dkey = dt.strftime("%Y-%m-%d")
-                de = day_map.setdefault(dkey, {"cnt": 0, "tokens": 0})
+                de = day_map.setdefault(dkey, {"cnt": 0, "tokens": 0, "cost_usd": 0.0})
                 de["cnt"] += 1
                 de["tokens"] += int(r.get("tokens_total") or 0)
+                de["cost_usd"] += cost
 
         today = datetime.now().date()
         # Align to Sunday-start 53 weeks (full 12 months GitHub contributions graph)
@@ -808,6 +845,12 @@ def _read_analytics_ro(db_path: Path) -> dict:
                 w_days.append({"date": dkey, "cnt": info["cnt"], "tokens": info["tokens"]})
             heatmap_weeks.append({"month": month_lbl, "days": w_days})
             cur += timedelta(days=7)
+
+        by_day = []
+        for back in range(29, -1, -1):
+            dkey = (today - timedelta(days=back)).strftime("%Y-%m-%d")
+            info = day_map.get(dkey, {"cnt": 0, "tokens": 0, "cost_usd": 0.0})
+            by_day.append({"date": dkey, **info, "cost_usd": round(info["cost_usd"], 2)})
 
         by_project = sorted(proj_map.values(), key=lambda x: (x["tokens"], x["cnt"]), reverse=True)[:12]
 
@@ -868,6 +911,7 @@ def _read_analytics_ro(db_path: Path) -> dict:
                 "cache_savings_usd": round(cache_savings, 2),
             },
             "by_project": by_project,
+            "by_day": by_day,
             "by_tool": by_tool,
             "by_model": by_model,
             "timeline": timeline,
@@ -891,26 +935,7 @@ def _read_session_turns_ro(db_path: Path, session_key: str) -> dict:
         if not row:
             return {"session": {}, "turns": []}
         d = dict(row)
-        sess = AgentSession(
-            session_key=d["session_key"],
-            tool=d["tool"],
-            pid=d["pid"],
-            ppid=0,
-            tty=d["tty"],
-            status=d["status"],
-            name=d["name"],
-            model=d["model"],
-            effort=d["effort"],
-            cwd=d["cwd"],
-            git_branch=d["git_branch"],
-            cpu_pct=d["peak_cpu_pct"],
-            mem_mb=d["peak_mem_mb"],
-            uptime_sec=0.0,
-            session_id=d["session_id"],
-            account=d.get("account", ""),
-            prompt_preview=d.get("prompt_preview", ""),
-        )
-        turns = read_recent_turns(sess, limit=24)
+        turns = read_recent_turns(session_from_row(d), limit=24)
         resume_cmd = build_resume_command(d["tool"], d["session_id"], d["cwd"], d.get("account", ""))
         return {"session": d, "turns": turns, "resume_cmd": resume_cmd}
     except sqlite3.Error as exc:
@@ -930,13 +955,6 @@ def _int_param(qs: dict[str, list[str]], name: str, default: int, low: int, high
 def _make_handler(db_path: Path):
     analytics = _TtlCache(30.0)
     quotas = _TtlCache(15.0)
-
-    def read_quotas() -> dict:
-        return {
-            "claude": get_claude_quota(),
-            "codex": refresh_all_codex_quotas(),
-            "opencode": get_opencode_totals(),
-        }
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:
@@ -975,12 +993,18 @@ def _make_handler(db_path: Path):
                 ok = age is not None and age < STALE_AFTER_MS
                 self._send_json({"ok": ok, "collector_age_ms": age}, status=200 if ok else 503)
             elif path == "/api/live":
-                rows, total = _read_sessions_ro(db_path, exited=False, limit=300)
+                rows, total = _read_sessions_ro(db_path, "ended_at_ms = 0", order="tokens_total DESC", limit=300)
                 self._send_json({"sessions": rows, "total": total, "collector_age_ms": _collector_age_ms(db_path)})
             elif path == "/api/history":
                 lim = _int_param(qs, "limit", 100, 10, 1000)
                 off = _int_param(qs, "offset", 0, 0, 2**31)
-                rows, total = _read_sessions_ro(db_path, exited=True, limit=lim, offset=off)
+                where, params = history_filter(
+                    tool=qs.get("tool", [""])[0],
+                    query=qs.get("q", [""])[0].strip(),
+                    since_ms=_int_param(qs, "from", 0, 0, 2**53),
+                    until_ms=_int_param(qs, "to", 0, 0, 2**53),
+                )
+                rows, total = _read_sessions_ro(db_path, where, params, limit=lim, offset=off)
                 self._send_json({"sessions": rows, "total": total})
             elif path == "/api/analytics":
                 self._send_json(analytics.get(lambda: _read_analytics_ro(db_path)))
@@ -1003,6 +1027,8 @@ def collect_forever(recorder: Recorder, collector: AgentCollector, interval: flo
         except Exception:
             ok = False
             log.exception("collection failed")
+        if ok:
+            sd_notify("WATCHDOG=1")
         failures = 0 if ok else failures + 1
         backoff = 2 ** min(failures - 4, 6) if failures >= 5 else 1
         stop.wait(max(interval, min(60.0, interval * backoff)))
@@ -1034,6 +1060,7 @@ def run_web_server(
 
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
+    sd_notify("READY=1")
     log.info("listening on http://%s:%d", host, port)
 
     try:

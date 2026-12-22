@@ -12,9 +12,7 @@ from agent_top.recorder import Recorder
 
 @pytest.fixture
 def server(tmp_path, monkeypatch, make_session):
-    monkeypatch.setattr(web, "get_claude_quota", dict)
-    monkeypatch.setattr(web, "refresh_all_codex_quotas", dict)
-    monkeypatch.setattr(web, "get_opencode_totals", dict)
+    monkeypatch.setattr(web, "read_quotas", lambda: {"claude": {}})
     rec = Recorder(tmp_path / "h.db", 250)
     rec.tick([make_session(), make_session("claude:old%20x")])
     rec.tick([make_session()])
@@ -81,3 +79,18 @@ def test_collector_survives_exceptions(tmp_path, make_session):
     web.collect_forever(rec, Flaky(), 0.01, stop)
     assert rec.store.get_session("claude:abc")["status"] == "BUSY"
     rec.close()
+
+
+def test_history_filters(server):
+    def total(qs):
+        return json.loads(server(f"/api/history?{qs}")[1])["total"]
+
+    assert total("tool=claude&q=n") == 1
+    assert total("tool=codex") == 0
+    assert total("q=%25") == 0  # LIKE wildcards are literal
+    assert total("to=5") == 0 and total("from=5") == 1
+
+
+def test_cost_per_day(server):
+    by_day = json.loads(server("/api/analytics")[1])["by_day"]
+    assert len(by_day) == 30 and by_day[0]["date"] < by_day[-1]["date"]

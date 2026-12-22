@@ -18,7 +18,7 @@ class FakeCollector:
 
 @pytest.fixture
 def tui(tmp_path, monkeypatch):
-    monkeypatch.setattr(app_module, "_read_quotas", dict)
+    monkeypatch.setattr(app_module, "read_quotas", dict)
 
     def _make(sessions, interval=0.1):
         a = AgentTopApp(interval=interval, db_path=tmp_path / "h.db")
@@ -68,5 +68,42 @@ def test_pause_keeps_recording(tui, make_session):
             a.collector.sessions.clear()
             await _until(lambda: a.store.get_session("claude:abc")["ended_at_ms"] > 0)
             assert table.row_count == 1
+
+    asyncio.run(run())
+
+
+def test_history_view_supports_details_and_filters(tui, make_session):
+    async def run():
+        a = tui([make_session(name="alpha"), make_session("codex:x", name="beta")])
+        async with a.run_test(size=(200, 40)) as pilot:
+            table = a.query_one("#main-table")
+            await _until(lambda: table.row_count == 2)
+            a.collector.sessions.clear()
+            await _until(lambda: table.row_count == 0)
+            await pilot.press("h")
+            assert table.row_count == 2
+            await pilot.press("2")
+            assert [s.name for s in a._row_to_session.values()] == ["beta"]
+            assert "beta" in str(a.query_one("#detail-pane").render())
+            await pilot.press("v")
+            await pilot.pause(0.1)
+            assert a.screen.query_one("#conv-body")
+
+    asyncio.run(run())
+
+
+def test_table_updates_in_place(tui, make_session):
+    async def run():
+        a = tui([make_session()], interval=60)
+        async with a.run_test(size=(200, 40)) as pilot:
+            table = a.query_one("#main-table")
+            await _until(lambda: table.row_count == 1)
+            rebuilt = []
+            table.clear = lambda *x, **k: rebuilt.append(1)
+            a.collector.sessions[:] = [make_session(status="WAIT")]
+            a.refresh_data()
+            await _until(lambda: str(table.get_cell("claude:abc", "STATE")) == "WAIT")
+            await pilot.pause()
+            assert not rebuilt
 
     asyncio.run(run())

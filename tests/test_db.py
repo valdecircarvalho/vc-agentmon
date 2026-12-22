@@ -163,3 +163,14 @@ def test_codex_cached_input_is_split_once(tmp_path):
         s = HistoryStore(path)
         assert (_row(s, "codex:a")["tokens_in"], _row(s, "codex:a")["tokens_cache_read"]) == (20, 80)
         s.close()
+
+
+def test_downsample_keeps_one_per_minute(store, make_session):
+    store.record_snapshot([make_session()], sample_metrics=False)
+    base = (int(time.time() * 1000) - 7 * 3_600_000) // 60_000 * 60_000
+    for off in (0, 10_000, 20_000, 60_000):
+        store.conn.execute(
+            "INSERT INTO samples (ts_ms, session_key, cpu_pct, mem_mb) VALUES (?, 'x', 0, 0)", (base + off,)
+        )
+    assert store.maintain() and store.maintain()
+    assert [r[0] - base for r in store.conn.execute("SELECT ts_ms FROM samples ORDER BY ts_ms")] == [0, 60_000]

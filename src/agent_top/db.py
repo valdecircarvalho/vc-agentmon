@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 import sqlite3
@@ -187,6 +188,43 @@ _REFRESHABLE = (
 )
 
 
+def history_filter(
+    tool: str = "", query: str = "", since_ms: int = 0, until_ms: int = 0
+) -> tuple[str, list[str | int]]:
+    """WHERE clause (and parameters) selecting finished sessions."""
+    where: list[str] = ["ended_at_ms > 0"]  # literal, so the partial index applies
+    params: list[str | int] = []
+    if tool:
+        where.append("tool = ?")
+        params.append(tool)
+    if query:
+        pattern = "%" + query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        columns = ("name", "prompt_preview", "cwd", "model", "git_branch")
+        where.append("(" + " OR ".join(f"{c} LIKE ? ESCAPE '\\'" for c in columns) + ")")
+        params += [pattern] * len(columns)
+    if since_ms:
+        where.append("last_seen_ms >= ?")
+        params.append(since_ms)
+    if until_ms:
+        where.append("started_at_ms < ?")
+        params.append(until_ms)
+    return " AND ".join(where), params
+
+
+def session_from_row(row: sqlite3.Row | dict) -> AgentSession:
+    d = dict(row)
+    known = {f.name for f in dataclasses.fields(AgentSession)}
+    ended = d["ended_at_ms"] or d["last_seen_ms"]
+    return AgentSession(
+        **{k: v for k, v in d.items() if k in known and k != "is_daemon"},
+        ppid=0,
+        cpu_pct=d["peak_cpu_pct"],
+        mem_mb=d["peak_mem_mb"],
+        uptime_sec=max(0.0, (ended - d["started_at_ms"]) / 1000),
+        is_daemon=bool(d["is_daemon"]),
+    )
+
+
 def _session_row(s: AgentSession) -> dict:
     row = {c: getattr(s, c) for c in _COLUMNS if hasattr(s, c)}
     row["is_daemon"] = int(s.is_daemon)
@@ -347,6 +385,7 @@ class HistoryStore:
             try:
                 with self._write_tx() as conn:
                     conn.execute("DELETE FROM samples WHERE ts_ms < ?", (cutoff_ms,))
+                    self._downsample(conn, now_ms)
                 if not self._vacuum_checked:
                     pages = self.conn.execute("PRAGMA page_count").fetchone()[0]
                     free = self.conn.execute("PRAGMA freelist_count").fetchone()[0]
@@ -359,6 +398,26 @@ class HistoryStore:
             except sqlite3.Error as exc:
                 log_limited(log, logging.WARNING, "maintain", "maintenance postponed: %s", exc)
                 return False
+
+    def _downsample(self, conn: sqlite3.Connection, now_ms: int) -> None:
+        """Keep one sample per session and minute beyond the configured age."""
+        hours = get_config()["storage"]["samples_downsample_after_hours"]
+        until = (now_ms - int(hours * 3_600_000)) // 60_000 * 60_000
+        row = conn.execute("SELECT value FROM meta WHERE key = 'downsampled_until_ms'").fetchone()
+        since = int(row[0]) if row else 0
+        if until <= since:
+            return
+        conn.execute(
+            """
+            DELETE FROM samples
+            WHERE ts_ms >= :since AND ts_ms < :until
+              AND id NOT IN (SELECT MIN(id) FROM samples
+                             WHERE ts_ms >= :since AND ts_ms < :until
+                             GROUP BY session_key, ts_ms / 60000)
+            """,
+            {"since": since, "until": until},
+        )
+        self._set_meta(conn, "downsampled_until_ms", until)
 
     def insert_historical(self, rows: Iterable[dict], refresh: bool = False) -> tuple[int, int]:
         """Import finished sessions in short transactions. Returns (added, updated).
@@ -452,9 +511,10 @@ class HistoryStore:
         rows = self._read("SELECT * FROM sessions WHERE session_key = ?", (session_key,))
         return rows[0] if rows else None
 
-    def get_recent_history(self, limit: int = 100) -> list[sqlite3.Row]:
+    def get_recent_history(self, limit: int = 100, tool: str = "", query: str = "") -> list[sqlite3.Row]:
+        where, params = history_filter(tool=tool, query=query)
         return self._read(
-            "SELECT * FROM sessions WHERE ended_at_ms > 0 ORDER BY last_seen_ms DESC LIMIT ?", (limit,)
+            f"SELECT * FROM sessions WHERE {where} ORDER BY last_seen_ms DESC LIMIT ?", (*params, limit)
         )
 
     def get_summary_stats(self) -> dict[str, int | float]:
