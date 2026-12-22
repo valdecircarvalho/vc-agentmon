@@ -100,13 +100,33 @@ def _migrate_2(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_live ON sessions(session_key) WHERE ended_at_ms = 0")
 
 
-MIGRATIONS = [_migrate_1, _migrate_2]
+def _migrate_3(conn: sqlite3.Connection) -> None:
+    """Split cache tokens into read/write and add current CPU/memory."""
+    _add_columns(
+        conn,
+        "sessions",
+        {
+            "tokens_cache_read": "INTEGER DEFAULT 0",
+            "tokens_cache_write": "INTEGER DEFAULT 0",
+            "cur_cpu_pct": "REAL DEFAULT 0.0",
+            "cur_mem_mb": "REAL DEFAULT 0.0",
+        },
+    )
+    # Codex reports cached tokens as part of the input; tokens_in now excludes them, as for other tools.
+    conn.execute(
+        "UPDATE sessions SET tokens_cache_read = tokens_cache, tokens_in = tokens_in - tokens_cache "
+        "WHERE tool = 'codex' AND tokens_cache > 0 AND tokens_in >= tokens_cache"
+    )
+
+
+MIGRATIONS = [_migrate_1, _migrate_2, _migrate_3]
 SCHEMA_VERSION = len(MIGRATIONS)
 
 # How each column is updated when the session row already exists.
 _REPLACE = "excluded.{c}"
 _KEEP_IF_EMPTY = "CASE WHEN excluded.{c} != '' THEN excluded.{c} ELSE sessions.{c} END"
 _MAX = "MAX(sessions.{c}, excluded.{c})"
+_IF_NONZERO = "CASE WHEN excluded.{c} > 0 THEN excluded.{c} ELSE sessions.{c} END"
 _IMMUTABLE = ""
 
 _COLUMNS: dict[str, str] = {
@@ -131,17 +151,21 @@ _COLUMNS: dict[str, str] = {
     "parent_id": _KEEP_IF_EMPTY,
     "account": _KEEP_IF_EMPTY,
     "last_action": _KEEP_IF_EMPTY,
+    "cur_cpu_pct": _REPLACE,
+    "cur_mem_mb": _REPLACE,
     "peak_cpu_pct": _MAX,
     "peak_mem_mb": _MAX,
-    "tokens_in": _MAX,
-    "tokens_out": _MAX,
-    "tokens_cache": _MAX,
-    "tokens_total": _MAX,
-    "cost_usd": _MAX,
-    "step_count": _MAX,
+    "tokens_in": _IF_NONZERO,
+    "tokens_out": _IF_NONZERO,
+    "tokens_cache": _IF_NONZERO,
+    "tokens_cache_read": _IF_NONZERO,
+    "tokens_cache_write": _IF_NONZERO,
+    "tokens_total": _IF_NONZERO,
+    "cost_usd": _IF_NONZERO,
+    "step_count": _IF_NONZERO,
 }
 # Change every tick on their own, so they must not trigger a rewrite.
-_VOLATILE = {"last_seen_ms", "peak_cpu_pct", "peak_mem_mb"}
+_VOLATILE = {"last_seen_ms", "cur_cpu_pct", "cur_mem_mb", "peak_cpu_pct", "peak_mem_mb"}
 _FINGERPRINT = [c for c in _COLUMNS if c not in _VOLATILE]
 
 _INSERT_SQL = "INTO sessions ({}) VALUES ({})".format(", ".join(_COLUMNS), ", ".join(f":{c}" for c in _COLUMNS))
@@ -150,14 +174,24 @@ _UPSERT_SQL = f"INSERT {_INSERT_SQL} ON CONFLICT(session_key) DO UPDATE SET " + 
 )
 
 # Fields --backfill --refresh may overwrite, and only when the source provides them.
-_REFRESHABLE = ("tokens_in", "tokens_out", "tokens_cache", "tokens_total", "model", "cost_usd", "step_count")
+_REFRESHABLE = (
+    "tokens_in",
+    "tokens_out",
+    "tokens_cache",
+    "tokens_cache_read",
+    "tokens_cache_write",
+    "tokens_total",
+    "model",
+    "cost_usd",
+    "step_count",
+)
 
 
 def _session_row(s: AgentSession) -> dict:
     row = {c: getattr(s, c) for c in _COLUMNS if hasattr(s, c)}
     row["is_daemon"] = int(s.is_daemon)
-    row["peak_cpu_pct"] = s.cpu_pct
-    row["peak_mem_mb"] = s.mem_mb
+    row["cur_cpu_pct"] = row["peak_cpu_pct"] = s.cpu_pct
+    row["cur_mem_mb"] = row["peak_mem_mb"] = s.mem_mb
     row["ended_at_ms"] = 0
     return row
 
@@ -261,6 +295,12 @@ class HistoryStore:
                     # Sessions that vanished while nobody was collecting ended when last seen, not now.
                     ended = "MAX(last_seen_ms, started_at_ms, 1)" if self._first_snapshot else str(now_ms)
                     placeholders = ",".join("?" for _ in rows)
+                    # Without a session id there is nothing to resume or refresh: do not keep it as history.
+                    conn.execute(
+                        "DELETE FROM sessions "
+                        f"WHERE ended_at_ms = 0 AND session_id = '' AND session_key NOT IN ({placeholders})",
+                        list(rows),
+                    )
                     conn.execute(
                         f"UPDATE sessions SET status = 'EXITED', ended_at_ms = {ended} "
                         f"WHERE ended_at_ms = 0 AND session_key NOT IN ({placeholders})",
@@ -346,8 +386,8 @@ class HistoryStore:
                     added = updated = 0
                     with self._write_tx() as conn:
                         for row in batch:
-                            full = {c: 0 if rule == _MAX else "" for c, rule in _COLUMNS.items()}
-                            full |= {"pid": 0, "is_daemon": 0, "context_pct": 0.0, "tty": "hist", "status": "EXITED"}
+                            full = {c: 0 if rule in (_MAX, _IF_NONZERO) else "" for c, rule in _COLUMNS.items()}
+                            full |= {"pid": 0, "is_daemon": 0, "context_pct": 0.0, "cur_cpu_pct": 0.0, "cur_mem_mb": 0.0, "tty": "hist", "status": "EXITED"}
                             full |= {k: v for k, v in row.items() if k in _COLUMNS}
                             full["name"], full["prompt_preview"] = full["name"][:80], full["prompt_preview"][:160]
                             full["last_seen_ms"] = full["ended_at_ms"]
@@ -367,6 +407,33 @@ class HistoryStore:
                 if attempt < attempts:
                     time.sleep(1.0)
         raise RuntimeError(f"could not write to {self.db_path}: database stayed locked")
+
+    def cleanup(self) -> tuple[Path, dict[str, int]]:
+        """Back up the database, then delete finished rows that never identified a real session.
+
+        Raises sqlite3.Error on failure: unlike the other methods this one is run by hand.
+        """
+        backup = self.db_path.with_name(f"{self.db_path.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+        with self._lock:
+            if not self._ensure_schema():
+                raise sqlite3.OperationalError("database not ready")
+            target = sqlite3.connect(backup)
+            try:
+                self.conn.backup(target)
+                if target.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                    raise sqlite3.DatabaseError(f"backup {backup} failed verification")
+            finally:
+                target.close()
+            deleted: dict[str, int] = {}
+            with self._write_tx() as conn:
+                # OpenCode rows keyed by pid held the sum of several sessions; real ids start with "ses_".
+                where = "ended_at_ms > 0 AND (session_id = '' OR session_key GLOB 'opencode:[0-9]*')"
+                for tool, count in conn.execute(f"SELECT tool, COUNT(*) FROM sessions WHERE {where} GROUP BY tool"):
+                    deleted[tool] = count
+                conn.execute(f"DELETE FROM sessions WHERE {where}")
+            self.conn.execute("VACUUM")
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        return backup, deleted
 
     # -- reading -------------------------------------------------------------------------------
 

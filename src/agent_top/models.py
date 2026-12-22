@@ -36,7 +36,9 @@ class AgentSession:
     uptime_sec: float
     tokens_in: int = 0
     tokens_out: int = 0
-    tokens_cache: int = 0
+    tokens_cache: int = 0  # tokens_cache_read + tokens_cache_write
+    tokens_cache_read: int = 0
+    tokens_cache_write: int = 0
     tokens_total: int = 0
     context_pct: float = 0.0
     cost_usd: float = 0.0
@@ -48,6 +50,7 @@ class AgentSession:
     prompt_preview: str = ""
     cmdline: str = ""
     is_daemon: bool = False
+    shares_parent_process: bool = False  # one of several sessions served by the same daemon
     started_at_ms: int = 0
     updated_at_ms: int = 0
     children: list[ChildProc] = field(default_factory=list)

@@ -91,15 +91,34 @@ def main() -> None:
     )
     parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="Custom SQLite history DB path")
     parser.add_argument("--refresh", action="store_true", help="With --backfill: also recompute already imported sessions")
+    parser.add_argument(
+        "--cleanup", action="store_true", help="Back up the DB, then delete finished rows without a session id"
+    )
     args = parser.parse_args()
     if args.refresh and not args.backfill:
         parser.error("--refresh requires --backfill")
     interval = max(1.0, args.interval if args.interval is not None else (10.0 if args.serve else 2.5))
 
-    one_shot = args.backfill or args.serve or args.web or args.history or args.list or args.json
+    one_shot = args.backfill or args.cleanup or args.serve or args.web or args.history or args.list or args.json
     setup_logging("cli" if one_shot else "tui")
 
     # Imports below are deferred: the service and one-shot commands must not load Textual.
+    if args.cleanup:
+        from agent_top.writer_lock import WriterLock
+
+        lock = WriterLock(args.db)
+        if not lock.try_acquire():
+            parser.exit(1, "Another vcagentmon is recording. Stop the service and any open TUI first.\n")
+        store = HistoryStore(args.db, busy_timeout_ms=5000)
+        try:
+            backup, deleted = store.cleanup()
+        finally:
+            store.close()
+            lock.release()
+        print(f"Backup: {backup}")
+        print(f"Deleted: {deleted or 'nothing'}")
+        return
+
     if args.backfill:
         from agent_top.backfill import run_backfill
 

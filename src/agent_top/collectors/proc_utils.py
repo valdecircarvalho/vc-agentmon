@@ -16,7 +16,8 @@ from agent_top.models import ChildProc
 log = logging.getLogger(__name__)
 
 _BOOT_TIME: float | None = None
-_CLK_TCK = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
+CLK_TCK = os.sysconf("SC_CLK_TCK")
+_PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
 
 
 def _get_boot_time() -> float:
@@ -94,7 +95,23 @@ def query_foreign_db(path: Path, sql: str, params: tuple = (), min_age_s: float 
     return rows
 
 
+_BRANCH_CACHE: dict[str, tuple[float, str]] = {}
+
+
 def get_git_branch(cwd: str) -> str:
+    """Current branch of cwd's repository, cached for 5s."""
+    now = time.monotonic()
+    cached = _BRANCH_CACHE.get(cwd)
+    if cached and now - cached[0] < 5.0:
+        return cached[1]
+    if len(_BRANCH_CACHE) > 256:
+        _BRANCH_CACHE.clear()
+    branch = _read_git_branch(cwd)
+    _BRANCH_CACHE[cwd] = (now, branch)
+    return branch
+
+
+def _read_git_branch(cwd: str) -> str:
     """Read current git branch directly from .git/HEAD without spawning git."""
     if not cwd:
         return ""
@@ -169,11 +186,21 @@ def read_proc_meta(pid: int) -> tuple[int, float, float]:
         fields = raw[rparen + 2 :].split()
         ppid = int(fields[1])
         start_ticks = int(fields[19])
-        create_sec = _get_boot_time() + (start_ticks / _CLK_TCK)
+        create_sec = _get_boot_time() + (start_ticks / CLK_TCK)
         uptime_sec = max(0.0, time.time() - create_sec)
         return ppid, create_sec, uptime_sec
     except (OSError, IndexError, ValueError):
         return 0, 0.0, 0.0
+
+
+def read_proc_usage(pid: int) -> tuple[int, int, float] | None:
+    """Return (start ticks, CPU ticks used so far, resident MB), or None if the process is gone."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+        fields = raw[raw.rindex(")") + 2 :].split()
+        return int(fields[19]), int(fields[11]) + int(fields[12]), int(fields[21]) * _PAGE_SIZE / 1048576
+    except (OSError, IndexError, ValueError):
+        return None
 
 
 def read_proc_cmdline(pid: int) -> list[str]:

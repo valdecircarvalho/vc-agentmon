@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import glob
 import json
 import re
 import time
+from collections import OrderedDict
 from pathlib import Path
 
+from agent_top.collectors.jsonl_tail import JsonlTailCache
 from agent_top.collectors.proc_utils import (
     get_git_branch,
     read_direct_children,
@@ -16,6 +19,7 @@ from agent_top.collectors.proc_utils import (
     read_proc_tty,
 )
 from agent_top.models import AgentSession
+from agent_top.pricing import context_window
 
 CLAUDE_DIR = Path.home() / ".claude"
 SESSIONS_DIR = CLAUDE_DIR / "sessions"
@@ -55,102 +59,101 @@ def get_claude_quota() -> dict[str, dict]:
     except OSError:
         return {}
 
-# Cache incremental JSONL state: {path: {"offset": int, "in": int, "out": int, "cache": int, "ctx": int, "model": str, "prompt": str, "action": str}}
-_JSONL_CACHE: dict[Path, dict] = {}
+
+def new_jsonl_state() -> dict:
+    return {
+        "in": 0, "out": 0, "cache_read": 0, "cache_write": 0, "ctx": 0,
+        "model": "", "prompt": "", "action": "", "mtime": 0.0, "usage_by_id": OrderedDict(),
+    }  # fmt: skip
 
 
-def _encode_cwd(cwd: str) -> str:
-    return re.sub(r"[/.]", "-", cwd)
+_JSONL_CACHE = JsonlTailCache(new_jsonl_state)
+_PATH_CACHE: dict[str, tuple[float, Path | None]] = {}
 
 
-def _context_window_for(model: str) -> int:
-    m = model.lower()
-    if "1m" in m or "opus-4-6" in m or "sonnet-4-6" in m:
-        return 1_000_000
-    return 200_000
+def find_claude_jsonl(cwd: str, session_id: str) -> Path | None:
+    """Locate a transcript: by the known directory encoding, else by its unique session id."""
+    if not session_id:
+        return None
+    now = time.monotonic()
+    cached = _PATH_CACHE.get(session_id)
+    if cached and (now - cached[0] < 30.0 if cached[1] is None else cached[1].exists()):
+        return cached[1]
+    path: Path | None = PROJECTS_DIR / re.sub(r"[/.]", "-", cwd) / f"{session_id}.jsonl"
+    if not path.exists():
+        path = next(PROJECTS_DIR.glob(f"*/{glob.escape(session_id)}.jsonl"), None)
+    if len(_PATH_CACHE) > 1024:
+        _PATH_CACHE.clear()
+    _PATH_CACHE[session_id] = (now, path)
+    return path
+
+
+def add_usage(state: dict, msg: dict) -> None:
+    """Accumulate model and tokens from one transcript message.
+
+    Claude Code writes one line per content block, repeating the message id and its usage, so only
+    what exceeds the usage already counted for that id is added.
+    """
+    model = msg.get("model")
+    if model and model != "<synthetic>":
+        state["model"] = str(model)
+    usage = msg.get("usage")
+    if not isinstance(usage, dict):
+        return
+    fields = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+    current = tuple(int(usage.get(f) or 0) for f in fields)
+    seen: OrderedDict = state["usage_by_id"]
+    msg_id = msg.get("id")
+    counted = seen.get(msg_id, (0, 0, 0, 0)) if msg_id else (0, 0, 0, 0)
+    for key, new, old in zip(("in", "out", "cache_read", "cache_write"), current, counted, strict=True):
+        state[key] += max(0, new - old)
+    if msg_id:
+        seen[msg_id] = tuple(map(max, current, counted))
+        seen.move_to_end(msg_id)
+        if len(seen) > 512:
+            seen.popitem(last=False)
+    context = current[0] + current[2] + current[3]
+    if context > 0:
+        state["ctx"] = context
+
+
+def first_prompt_line(content: object) -> str:
+    """First line of the user's text in a message, ignoring tool results."""
+    texts = [content] if isinstance(content, str) else []
+    if isinstance(content, list):
+        texts = [str(b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+    return next((t.strip().splitlines()[0][:160] for t in texts if t.strip()), "")
 
 
 def _read_jsonl_incremental(cwd: str, session_id: str) -> dict:
-    if not cwd or not session_id:
+    path = find_claude_jsonl(cwd, session_id)
+    if path is None:
         return {}
-    jsonl_path = PROJECTS_DIR / _encode_cwd(cwd) / f"{session_id}.jsonl"
-    if not jsonl_path.exists():
-        return {}
-
-    state = _JSONL_CACHE.setdefault(
-        jsonl_path,
-        {"offset": 0, "in": 0, "out": 0, "cache": 0, "ctx": 0, "model": "", "prompt": "", "action": ""},
-    )
     try:
-        size = jsonl_path.stat().st_size
-        if size < state["offset"]:
-            state["offset"] = 0
-            state["in"] = state["out"] = state["cache"] = state["ctx"] = 0
-        if size == state["offset"]:
-            return state
-
-        with jsonl_path.open("r", encoding="utf-8", errors="ignore") as fh:
-            fh.seek(state["offset"])
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-
-                otype = obj.get("type")
-                if otype == "user":
-                    msg = obj.get("message", {})
-                    content = msg.get("content") if isinstance(msg, dict) else None
-                    if isinstance(content, str) and content.strip():
-                        if not state["prompt"]:
-                            state["prompt"] = content.strip().splitlines()[0][:160]
-                        state["action"] = "user prompt"
-                    elif isinstance(content, list):
-                        for block in content:
-                            if isinstance(block, dict):
-                                btype = block.get("type")
-                                if btype == "tool_result":
-                                    state["action"] = "tool result"
-                                elif btype == "text":
-                                    txt = block.get("text", "").strip()
-                                    if txt and not state["prompt"]:
-                                        state["prompt"] = txt.splitlines()[0][:160]
-                                        state["action"] = "user prompt"
-                                        break
-
-                msg = obj.get("message")
-                if isinstance(msg, dict):
-                    if msg.get("model"):
-                        state["model"] = str(msg["model"])
-                    content = msg.get("content")
-                    if otype == "assistant" and isinstance(content, list):
-                        for block in content:
-                            if isinstance(block, dict):
-                                btype = block.get("type")
-                                if btype == "tool_use":
-                                    state["action"] = f"tool:{block.get('name', '?')}"
-                                elif btype == "thinking":
-                                    state["action"] = "thinking"
-                                elif btype == "text":
-                                    state["action"] = "reply"
-                    usage = msg.get("usage")
-                    if isinstance(usage, dict):
-                        u_in = int(usage.get("input_tokens", 0) or 0)
-                        u_out = int(usage.get("output_tokens", 0) or 0)
-                        u_cr = int(usage.get("cache_read_input_tokens", 0) or 0)
-                        u_cc = int(usage.get("cache_creation_input_tokens", 0) or 0)
-                        state["in"] += u_in
-                        state["out"] += u_out
-                        state["cache"] += u_cr + u_cc
-                        if (u_in + u_cr + u_cc) > 0:
-                            state["ctx"] = u_in + u_cr + u_cc
-            state["offset"] = fh.tell()
-            state["mtime"] = jsonl_path.stat().st_mtime
+        state, objects = _JSONL_CACHE.advance(path)
     except OSError:
-        pass
+        return {}
+    for obj in objects:
+        msg = obj.get("message")
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if obj.get("type") == "user":
+            prompt = first_prompt_line(content)
+            if prompt:
+                state["prompt"] = state["prompt"] or prompt
+                state["action"] = "user prompt"
+            elif isinstance(content, list):
+                state["action"] = "tool result"
+        elif obj.get("type") == "assistant" and isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict):
+                    kind = block.get("type")
+                    if kind == "tool_use":
+                        state["action"] = f"tool:{block.get('name', '?')}"
+                    elif kind in ("thinking", "text"):
+                        state["action"] = "thinking" if kind == "thinking" else "reply"
+        add_usage(state, msg)
     return state
 
 
@@ -180,17 +183,20 @@ def collect_claude(pids: list[int]) -> list[AgentSession]:
     sessions: list[AgentSession] = []
     now = time.time()
     for pid in pids:
-        ppid, _, uptime = read_proc_meta(pid)
+        ppid, create_sec, uptime = read_proc_meta(pid)
         if uptime == 0.0 and ppid == 0:
             continue
         argv = read_proc_cmdline(pid)
+        create_ms = int(create_sec * 1000)
 
         meta: dict = {}
         meta_file = SESSIONS_DIR / f"{pid}.json"
         if meta_file.exists():
             try:
                 meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except (OSError, ValueError):
+                meta = {}
+            if not isinstance(meta, dict):
                 meta = {}
 
         flag_model, flag_effort, flag_name = _parse_cmdline_flags(argv)
@@ -220,14 +226,17 @@ def collect_claude(pids: list[int]) -> list[AgentSession]:
 
         tokens_in = int(jstats.get("in", 0))
         tokens_out = int(jstats.get("out", 0))
-        tokens_cache = int(jstats.get("cache", 0))
-        model_name = flag_model or str(jstats.get("model", ""))
+        cache_read = int(jstats.get("cache_read", 0))
+        cache_write = int(jstats.get("cache_write", 0))
+        tokens_cache = cache_read + cache_write
+        # The transcript has the exact model; the flag may be just an alias such as "opus".
+        model_name = str(jstats.get("model") or flag_model)
         ctx_tokens = int(jstats.get("ctx", 0))
-        ctx_pct = min(100.0, round((ctx_tokens / _context_window_for(model_name)) * 100.0, 1)) if ctx_tokens else 0.0
+        ctx_pct = min(100.0, round((ctx_tokens / context_window(model_name)) * 100.0, 1)) if ctx_tokens else 0.0
 
         sessions.append(
             AgentSession(
-                session_key=f"claude:{session_id or pid}",
+                session_key=f"claude:{session_id}" if session_id else f"claude:pid:{pid}:{create_ms}",
                 tool="claude",
                 pid=pid,
                 ppid=ppid,
@@ -244,13 +253,15 @@ def collect_claude(pids: list[int]) -> list[AgentSession]:
                 tokens_in=tokens_in,
                 tokens_out=tokens_out,
                 tokens_cache=tokens_cache,
+                tokens_cache_read=cache_read,
+                tokens_cache_write=cache_write,
                 tokens_total=tokens_in + tokens_out + tokens_cache,
                 context_pct=ctx_pct,
                 last_action=last_act,
                 session_id=session_id,
                 prompt_preview=str(jstats.get("prompt", "")),
                 cmdline=" ".join(argv)[:240],
-                started_at_ms=int(meta.get("startedAt", 0) or 0),
+                started_at_ms=int(meta.get("startedAt") or create_ms),
                 updated_at_ms=int(meta.get("updatedAt", 0) or 0),
                 children=children,
             )

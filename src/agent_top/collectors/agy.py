@@ -118,7 +118,7 @@ def collect_agy(pids: list[int]) -> list[AgentSession]:
 
         sessions.append(
             AgentSession(
-                session_key=f"agy:{conv_id or pid}",
+                session_key=f"agy:{conv_id}" if conv_id else f"agy:pid:{pid}:{create_ms}",
                 tool="agy",
                 pid=pid,
                 ppid=ppid,

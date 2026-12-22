@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-import re
 import shlex
 import sqlite3
 from pathlib import Path
 
 from agent_top.collectors.agy import AGY_DB, AGY_HISTORY
+from agent_top.collectors.claude import find_claude_jsonl
 from agent_top.collectors.opencode import OPENCODE_DB
 from agent_top.collectors.proc_utils import open_sqlite_ro
 from agent_top.models import AgentSession
@@ -47,10 +47,9 @@ def _tail_lines(path: Path, max_bytes: int = 250_000) -> list[str]:
 def read_recent_turns(session: AgentSession, limit: int = 12) -> list[tuple[str, str]]:
     """Return list of (role_label, text_snippet) for the selected session."""
     if session.tool == "claude" and session.session_id and session.cwd:
-        encoded = re.sub(r"[/.]", "-", session.cwd)
-        jpath = Path.home() / ".claude" / "projects" / encoded / f"{session.session_id}.jsonl"
+        jpath = find_claude_jsonl(session.cwd, session.session_id)
         turns: list[tuple[str, str]] = []
-        for line in _tail_lines(jpath):
+        for line in _tail_lines(jpath) if jpath else []:
             try:
                 obj = json.loads(line)
             except json.JSONDecodeError:
@@ -174,20 +173,15 @@ def read_recent_turns(session: AgentSession, limit: int = 12) -> list[tuple[str,
                 pass
             finally:
                 conn.close()
-        if AGY_HISTORY.exists():
+        for line in _tail_lines(AGY_HISTORY, 2_000_000):
+            if session.session_id not in line:
+                continue
             try:
-                with AGY_HISTORY.open("r", encoding="utf-8", errors="ignore") as fh:
-                    for line in fh:
-                        if session.session_id not in line:
-                            continue
-                        try:
-                            obj = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        if obj.get("conversationId") == session.session_id and obj.get("display"):
-                            turns.append(("USER", str(obj["display"]).strip()[:400]))
-            except OSError:
-                pass
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if obj.get("conversationId") == session.session_id and obj.get("display"):
+                turns.append(("USER", str(obj["display"]).strip()[:400]))
         if turns:
             return turns[-limit:]
 

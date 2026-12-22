@@ -22,30 +22,13 @@ from agent_top.collectors.proc_utils import open_sqlite_ro
 from agent_top.db import DEFAULT_DB_PATH
 from agent_top.log import log_limited
 from agent_top.models import AgentSession
+from agent_top.pricing import estimate_cost
 from agent_top.recorder import Recorder
 from agent_top.transcript import build_resume_command, read_recent_turns
 
 log = logging.getLogger(__name__)
 
 STALE_AFTER_MS = 60_000
-
-
-def _model_rates(model: str) -> tuple[float, float, float]:
-    m = (model or "").lower()
-    if "opus" in m:
-        return 15.0, 75.0, 1.50
-    if "haiku" in m:
-        return 0.80, 4.0, 0.08
-    if "gpt" in m or "codex" in m or "o3" in m or "o4" in m:
-        return 2.50, 10.0, 0.25
-    return 3.0, 15.0, 0.30
-
-
-def _estimate_cost(model: str, t_in: int, t_out: int, t_cache: int) -> tuple[float, float]:
-    r_in, r_out, r_cache = _model_rates(model)
-    cost = (t_in * r_in + t_out * r_out + t_cache * r_cache) / 1_000_000.0
-    savings = (t_cache * max(0.0, r_in - r_cache)) / 1_000_000.0
-    return round(cost, 4), round(savings, 4)
 
 
 def _project_name(cwd: str) -> str:
@@ -699,12 +682,7 @@ refresh();
 
 def _enrich_row(d: dict) -> dict:
     d["project"] = _project_name(d.get("cwd", ""))
-    cost, savings = _estimate_cost(
-        d.get("model", ""),
-        int(d.get("tokens_in") or 0),
-        int(d.get("tokens_out") or 0),
-        int(d.get("tokens_cache") or 0),
-    )
+    cost, savings = estimate_cost(d)
     d["est_cost_usd"] = cost
     d["cache_savings_usd"] = savings
     return d
@@ -770,8 +748,8 @@ def _read_analytics_ro(db_path: Path) -> dict:
     try:
         all_rows = [dict(r) for r in conn.execute(
             """
-            SELECT cwd, model, tokens_in, tokens_out, tokens_cache, tokens_total,
-                   started_at_ms, last_seen_ms, ended_at_ms
+            SELECT cwd, model, tokens_in, tokens_out, tokens_cache, tokens_cache_read, tokens_cache_write,
+                   tokens_total, cost_usd, started_at_ms, last_seen_ms, ended_at_ms
             FROM sessions
             """
         )]
@@ -789,12 +767,7 @@ def _read_analytics_ro(db_path: Path) -> dict:
         day_map: dict[str, dict] = {}
 
         for r in all_rows:
-            cost, sav = _estimate_cost(
-                r.get("model", ""),
-                int(r.get("tokens_in") or 0),
-                int(r.get("tokens_out") or 0),
-                int(r.get("tokens_cache") or 0),
-            )
+            cost, sav = estimate_cost(r)
             est_cost += cost
             cache_savings += sav
 

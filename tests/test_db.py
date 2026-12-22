@@ -117,3 +117,49 @@ def test_insert_historical(store, make_session):
     assert _row(store, "codex:1")["tokens_total"] == 5
     assert _row(store, "codex:1")["tokens_in"] == 7  # not provided by the source: untouched
     assert _row(store)["tokens_total"] == 99  # live session: untouched
+
+
+def test_sessions_without_id_are_not_kept(store, make_session):
+    store.record_snapshot([make_session("claude:pid:1:2", session_id="")])
+    assert store.get_session("claude:pid:1:2")
+    store.record_snapshot([])
+    assert store.get_session("claude:pid:1:2") is None
+
+
+def test_corrected_tokens_may_go_down_but_missing_ones_do_not(store, make_session):
+    store.record_snapshot([make_session(tokens_in=100)])
+    store.record_snapshot([make_session(tokens_in=60)])
+    assert _row(store)["tokens_in"] == 60
+    store.record_snapshot([make_session(tokens_in=0)])
+    assert _row(store)["tokens_in"] == 60
+
+
+def test_cleanup_backs_up_first(store, make_session):
+    base = {"started_at_ms": 1, "ended_at_ms": 2}
+    store.insert_historical(
+        [
+            {"session_key": "claude:123", "tool": "claude", **base},
+            {"session_key": "opencode:77", "tool": "opencode", "session_id": "ses_x", **base},
+            {"session_key": "opencode:ses_x", "tool": "opencode", "session_id": "ses_x", **base},
+        ]
+    )
+    store.record_snapshot([make_session("claude:pid:1:2", session_id="")])
+    backup, deleted = store.cleanup()
+    assert deleted == {"claude": 1, "opencode": 1}
+    assert store.existing_keys() == {"opencode:ses_x", "claude:pid:1:2"}
+    assert sqlite3.connect(backup).execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 4
+
+
+def test_codex_cached_input_is_split_once(tmp_path):
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    db._migrate_1(conn)
+    conn.execute(
+        "INSERT INTO sessions (session_key, tool, tokens_in, tokens_cache) VALUES ('codex:a', 'codex', 100, 80)"
+    )
+    conn.commit()
+    conn.close()
+    for _ in range(2):
+        s = HistoryStore(path)
+        assert (_row(s, "codex:a")["tokens_in"], _row(s, "codex:a")["tokens_cache_read"]) == (20, 80)
+        s.close()

@@ -11,17 +11,19 @@ from datetime import datetime
 from pathlib import Path
 
 from agent_top.collectors.agy import AGY_DB, AGY_HISTORY
-from agent_top.collectors.claude import PROJECTS_DIR
+from agent_top.collectors.claude import PROJECTS_DIR, add_usage, first_prompt_line, new_jsonl_state
 from agent_top.collectors.codex import _account_name
+from agent_top.collectors.jsonl_tail import parse_objects
 from agent_top.collectors.opencode import OPENCODE_DB
 from agent_top.collectors.proc_utils import open_sqlite_ro
 from agent_top.db import DEFAULT_DB_PATH, HistoryStore
+from agent_top.pricing import model_name
 
 log = logging.getLogger(__name__)
 
 
-def _iso_to_ms(val: str | None) -> int:
-    if not val:
+def _iso_to_ms(val: object) -> int:
+    if not isinstance(val, str) or not val:
         return 0
     try:
         return int(datetime.fromisoformat(val.replace("Z", "+00:00")).timestamp() * 1000)
@@ -47,47 +49,23 @@ def _read_claude(skip: set[str]) -> Iterator[dict]:
         sid = jpath.stem
         if f"claude:{sid}" in skip:
             continue
-        t_in = t_out = t_cache = 0
-        model = cwd = branch = prompt = ""
+        state = new_jsonl_state()
+        cwd = branch = prompt = ""
         first_ms = last_ms = 0
         try:
-            with jpath.open("r", encoding="utf-8", errors="ignore") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
+            with jpath.open("rb") as fh:
+                for obj in parse_objects(fh):
                     ts = _iso_to_ms(obj.get("timestamp"))
                     if ts:
-                        if not first_ms:
-                            first_ms = ts
+                        first_ms = first_ms or ts
                         last_ms = ts
-                    if not cwd and obj.get("cwd"):
-                        cwd = str(obj["cwd"])
-                    if not branch and obj.get("gitBranch"):
-                        branch = str(obj["gitBranch"])
-                    if not prompt and obj.get("type") == "user":
-                        msg = obj.get("message", {})
-                        c = msg.get("content") if isinstance(msg, dict) else None
-                        if isinstance(c, str) and c.strip():
-                            prompt = c.strip().splitlines()[0][:160]
-                        elif isinstance(c, list):
-                            for b in c:
-                                if isinstance(b, dict) and b.get("type") == "text" and b.get("text", "").strip():
-                                    prompt = b["text"].strip().splitlines()[0][:160]
-                                    break
+                    cwd = cwd or str(obj.get("cwd") or "")
+                    branch = branch or str(obj.get("gitBranch") or "")
                     msg = obj.get("message")
                     if isinstance(msg, dict):
-                        if msg.get("model"):
-                            model = str(msg["model"])
-                        u = msg.get("usage")
-                        if isinstance(u, dict):
-                            t_in += int(u.get("input_tokens") or 0)
-                            t_out += int(u.get("output_tokens") or 0)
-                            t_cache += int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
+                        if not prompt and obj.get("type") == "user":
+                            prompt = first_prompt_line(msg.get("content"))
+                        add_usage(state, msg)
             st = jpath.stat()
             if not first_ms:
                 first_ms = int(st.st_mtime * 1000)
@@ -96,21 +74,24 @@ def _read_claude(skip: set[str]) -> Iterator[dict]:
         except OSError:
             continue
 
+        cache = state["cache_read"] + state["cache_write"]
         yield {
             "session_key": f"claude:{sid}",
             "tool": "claude",
             "session_id": sid,
             "name": prompt or (Path(cwd).name if cwd else sid[:12]),
             "prompt_preview": prompt,
-            "model": model,
+            "model": state["model"],
             "cwd": cwd,
             "git_branch": branch,
             "started_at_ms": first_ms,
             "ended_at_ms": last_ms,
-            "tokens_in": t_in,
-            "tokens_out": t_out,
-            "tokens_cache": t_cache,
-            "tokens_total": t_in + t_out + t_cache,
+            "tokens_in": state["in"],
+            "tokens_out": state["out"],
+            "tokens_cache": cache,
+            "tokens_cache_read": state["cache_read"],
+            "tokens_cache_write": state["cache_write"],
+            "tokens_total": state["in"] + state["out"] + cache,
         }
 
 
@@ -229,7 +210,8 @@ def _read_opencode(skip: set[str]) -> Iterator[dict]:
             sid = str(r["id"])
             t_in = int(r["tokens_input"] or 0)
             t_out = int(r["tokens_output"] or 0)
-            t_cache = int(r["tokens_cache_read"] or 0) + int(r["tokens_cache_write"] or 0)
+            c_read, c_write = int(r["tokens_cache_read"] or 0), int(r["tokens_cache_write"] or 0)
+            t_cache = c_read + c_write
             c_ms = int(r["time_created"] or 0)
             u_ms = int(r["time_updated"] or c_ms)
             yield {
@@ -237,7 +219,7 @@ def _read_opencode(skip: set[str]) -> Iterator[dict]:
                 "tool": "opencode",
                 "session_id": sid,
                 "name": str(r["title"] or sid[:12]),
-                "model": str(r["model"] or ""),
+                "model": model_name(r["model"]),
                 "cwd": str(r["directory"] or ""),
                 "parent_id": str(r["parent_id"] or ""),
                 "started_at_ms": c_ms,
@@ -245,6 +227,8 @@ def _read_opencode(skip: set[str]) -> Iterator[dict]:
                 "tokens_in": t_in,
                 "tokens_out": t_out,
                 "tokens_cache": t_cache,
+                "tokens_cache_read": c_read,
+                "tokens_cache_write": c_write,
                 "tokens_total": t_in + t_out + t_cache,
                 "cost_usd": float(r["cost"] or 0.0),
             }

@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import functools
-import json
 import os
 import threading
 import time
 from pathlib import Path
 
+from agent_top.collectors.jsonl_tail import JsonlTailCache
 from agent_top.collectors.proc_utils import (
     get_git_branch,
     query_foreign_db,
@@ -23,8 +23,12 @@ from agent_top.models import AgentSession
 
 DEFAULT_CODEX_HOME = Path.home() / ".codex"
 
-# Incremental rollout cache: {path: {"offset": int, "in": int, "out": int, "cache": int, "ctx_pct": float, "action": str}}
-_ROLLOUT_CACHE: dict[Path, dict] = {}
+
+def _new_rollout_state() -> dict:
+    return {"in": 0, "out": 0, "cache": 0, "ctx_pct": 0.0, "action": "", "mtime": 0.0}
+
+
+_ROLLOUT_CACHE = JsonlTailCache(_new_rollout_state)
 
 # Latest rate_limits per Codex account: {account: {"5h_rem": int, "5h_reset": int, "7d_rem": int, "7d_reset": int}}
 CODEX_RATE_LIMITS: dict[str, dict] = {}
@@ -91,6 +95,8 @@ def refresh_all_codex_quotas() -> dict[str, dict]:
             continue
         if _QUOTA_SCAN_CACHE.get(newest) == mtime and account in CODEX_RATE_LIMITS:
             continue
+        if len(_QUOTA_SCAN_CACHE) > 256:
+            _QUOTA_SCAN_CACHE.clear()
         _QUOTA_SCAN_CACHE[newest] = mtime
         _parse_rollout_incremental(str(newest), account)
     return {k: dict(v) for k, v in CODEX_RATE_LIMITS.items()}
@@ -105,94 +111,107 @@ def _account_name(codex_home: Path) -> str:
     return name.lstrip(".") or "default"
 
 
+_THREAD_COLUMNS = """
+    SELECT id, rollout_path, cwd, title, first_user_message, model, reasoning_effort,
+           tokens_used, git_branch, created_at_ms, updated_at_ms, name
+    FROM threads
+"""
+
+
 def _load_recent_threads(codex_home: Path) -> list[dict]:
     return query_foreign_db(
         codex_home / "state_5.sqlite",
-        """
-        SELECT id, rollout_path, cwd, title, first_user_message, model, reasoning_effort,
-               tokens_used, git_branch, created_at_ms, updated_at_ms, name
-        FROM threads
-        WHERE archived = 0
-        ORDER BY updated_at_ms DESC
-        LIMIT 100
-        """,
+        _THREAD_COLUMNS + "WHERE archived = 0 ORDER BY updated_at_ms DESC LIMIT 100",
     )
+
+
+def _thread_by_rollout(codex_home: Path, rollout: str) -> dict | None:
+    rows = query_foreign_db(codex_home / "state_5.sqlite", _THREAD_COLUMNS + "WHERE rollout_path = ?", (rollout,))
+    return rows[0] if rows else None
+
+
+def _open_rollout(pid: int) -> str:
+    """Rollout file the process holds open: exact, unlike guessing by directory and time.
+
+    With several (a session and its subagents), the oldest is the main one; names start with a timestamp.
+    """
+    found = []
+    try:
+        with os.scandir(f"/proc/{pid}/fd") as it:
+            for entry in it:
+                try:
+                    target = os.readlink(entry.path)
+                except OSError:
+                    continue
+                name = os.path.basename(target)
+                if name.startswith("rollout-") and name.endswith(".jsonl"):
+                    found.append((name, target))
+    except OSError:
+        pass
+    return min(found)[1] if found else ""
+
+
+def _match_thread(threads: list[dict], used: set[str], cwd: str, create_ms: int) -> dict | None:
+    """Best guess when no rollout is open: same directory and active since the process started."""
+    candidates = [
+        t
+        for t in threads
+        if t["id"] not in used
+        and t.get("cwd") == cwd
+        and int(t.get("updated_at_ms") or 0) >= create_ms - 60_000
+    ]
+    return min(candidates, key=lambda t: abs(int(t.get("created_at_ms") or 0) - create_ms), default=None)
 
 
 @_synchronized
 def _parse_rollout_incremental(rollout_path_str: str, account: str) -> dict:
     if not rollout_path_str:
         return {}
-    rpath = Path(rollout_path_str)
-    if not rpath.exists():
-        return {}
-
-    state = _ROLLOUT_CACHE.setdefault(
-        rpath,
-        {"offset": 0, "in": 0, "out": 0, "cache": 0, "ctx_pct": 0.0, "action": ""},
-    )
     try:
-        size = rpath.stat().st_size
-        if size < state["offset"]:
-            state["offset"] = 0
-        if size == state["offset"]:
-            return state
-
-        with rpath.open("r", encoding="utf-8", errors="ignore") as fh:
-            fh.seek(state["offset"])
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-
-                otype = obj.get("type")
-                payload = obj.get("payload")
-                if not isinstance(payload, dict):
-                    continue
-
-                if otype == "event_msg":
-                    ptype = payload.get("type")
-                    if ptype == "token_count":
-                        info = payload.get("info")
-                        if isinstance(info, dict):
-                            tot = info.get("total_token_usage") or {}
-                            if isinstance(tot, dict):
-                                state["in"] = int(tot.get("input_tokens") or 0)
-                                state["out"] = int(tot.get("output_tokens") or 0)
-                                state["cache"] = int(tot.get("cached_input_tokens") or 0)
-                            last_u = info.get("last_token_usage") or {}
-                            ctx_win = int(info.get("model_context_window") or 0)
-                            if isinstance(last_u, dict) and ctx_win > 0:
-                                last_tot = int(last_u.get("total_tokens") or 0)
-                                if last_tot > 0:
-                                    state["ctx_pct"] = min(100.0, round((last_tot / ctx_win) * 100.0, 1))
-                        rl = payload.get("rate_limits")
-                        if isinstance(rl, dict):
-                            _update_rate_limits(account, rl)
-                    elif ptype == "user_message":
-                        state["action"] = "user prompt"
-                    elif ptype == "agent_message":
-                        state["action"] = "reply"
-                elif otype == "response_item":
-                    ptype = payload.get("type")
-                    if ptype in ("function_call", "custom_tool_call"):
-                        state["action"] = f"tool:{payload.get('name', '?')}"
-                    elif ptype == "reasoning":
-                        state["action"] = "thinking"
-                    elif ptype == "message":
-                        role = payload.get("role")
-                        if role == "user":
-                            state["action"] = "user prompt"
-                        elif role == "assistant":
-                            state["action"] = "reply"
-            state["offset"] = fh.tell()
-            state["mtime"] = rpath.stat().st_mtime
+        state, objects = _ROLLOUT_CACHE.advance(Path(rollout_path_str))
     except OSError:
-        pass
+        return {}
+    for obj in objects:
+        otype = obj.get("type")
+        payload = obj.get("payload")
+        if not isinstance(payload, dict):
+            continue
+
+        if otype == "event_msg":
+            ptype = payload.get("type")
+            if ptype == "token_count":
+                info = payload.get("info")
+                if isinstance(info, dict):
+                    tot = info.get("total_token_usage") or {}
+                    if isinstance(tot, dict):
+                        state["in"] = int(tot.get("input_tokens") or 0)
+                        state["out"] = int(tot.get("output_tokens") or 0)
+                        state["cache"] = int(tot.get("cached_input_tokens") or 0)
+                    last_u = info.get("last_token_usage") or {}
+                    ctx_win = int(info.get("model_context_window") or 0)
+                    if isinstance(last_u, dict) and ctx_win > 0:
+                        last_tot = int(last_u.get("total_tokens") or 0)
+                        if last_tot > 0:
+                            state["ctx_pct"] = min(100.0, round((last_tot / ctx_win) * 100.0, 1))
+                rl = payload.get("rate_limits")
+                if isinstance(rl, dict):
+                    _update_rate_limits(account, rl)
+            elif ptype == "user_message":
+                state["action"] = "user prompt"
+            elif ptype == "agent_message":
+                state["action"] = "reply"
+        elif otype == "response_item":
+            ptype = payload.get("type")
+            if ptype in ("function_call", "custom_tool_call"):
+                state["action"] = f"tool:{payload.get('name', '?')}"
+            elif ptype == "reasoning":
+                state["action"] = "thinking"
+            elif ptype == "message":
+                role = payload.get("role")
+                if role == "user":
+                    state["action"] = "user prompt"
+                elif role == "assistant":
+                    state["action"] = "reply"
     return state
 
 
@@ -237,17 +256,12 @@ def collect_codex(pids: list[int]) -> list[AgentSession]:
         children = read_direct_children(pid)
 
         matched: dict | None = None
-        if not is_daemon and threads:
-            candidates = [
-                t for t in threads if t["id"] not in used_thread_ids and t.get("cwd") == cwd
-            ]
-            if not candidates:
-                candidates = [t for t in threads if t["id"] not in used_thread_ids]
-            if candidates:
-                matched = min(
-                    candidates,
-                    key=lambda t: abs(int(t.get("created_at_ms") or 0) - create_ms),
-                )
+        if not is_daemon:
+            rollout = _open_rollout(pid)
+            matched = _thread_by_rollout(codex_home, rollout) if rollout else None
+            if matched is None:
+                matched = _match_thread(threads, used_thread_ids, cwd, create_ms)
+            if matched:
                 used_thread_ids.add(matched["id"])
 
         rstats: dict = {}
@@ -280,14 +294,14 @@ def collect_codex(pids: list[int]) -> list[AgentSession]:
                 status = "IDLE"
 
         session_id = str(matched.get("id", "")) if matched else ""
-        t_in = int(rstats.get("in") or 0)
-        t_out = int(rstats.get("out") or 0)
         t_cache = int(rstats.get("cache") or 0)
-        tokens_total = int(matched.get("tokens_used") or 0) if matched else (t_in + t_out)
+        t_in = max(0, int(rstats.get("in") or 0) - t_cache)  # Codex counts cached tokens as input
+        t_out = int(rstats.get("out") or 0)
+        tokens_total = int(matched.get("tokens_used") or 0) if matched else (t_in + t_out + t_cache)
 
         sessions.append(
             AgentSession(
-                session_key=f"codex:{account}:{session_id or pid}",
+                session_key=f"codex:{account}:{session_id or f'pid:{pid}:{create_ms}'}",
                 tool="codex",
                 pid=pid,
                 ppid=ppid,
@@ -304,6 +318,7 @@ def collect_codex(pids: list[int]) -> list[AgentSession]:
                 tokens_in=t_in,
                 tokens_out=t_out,
                 tokens_cache=t_cache,
+                tokens_cache_read=t_cache,
                 tokens_total=tokens_total,
                 context_pct=float(rstats.get("ctx_pct") or 0.0),
                 account=account,
