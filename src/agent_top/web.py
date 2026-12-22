@@ -893,7 +893,6 @@ def _read_analytics_ro(db_path: Path) -> dict:
                 WHERE ts_ms >= ?
                 GROUP BY 1
                 ORDER BY 1 ASC
-                LIMIT 180
                 """,
                 (int(time.time() * 1000) - 6 * 3600 * 1000,),
             ).fetchall()

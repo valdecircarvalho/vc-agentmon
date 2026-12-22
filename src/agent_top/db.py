@@ -249,6 +249,7 @@ class HistoryStore:
         self.conn = self._connect(busy_timeout_ms)
         self._read_conn = self._connect(250)
         self._ready = False
+        self._closed = False
         self._fingerprints: dict[str, tuple] = {}
         self._last_write_ms: dict[str, int] = {}
         self._peaks: dict[str, tuple[float, float]] = {}
@@ -267,6 +268,7 @@ class HistoryStore:
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             self.conn.close()
         with self._read_lock:
             self._read_conn.close()
@@ -288,6 +290,8 @@ class HistoryStore:
 
     def _ensure_schema(self) -> bool:
         """Apply pending migrations. Caller must hold self._lock; retried on the next write if it fails."""
+        if self._closed:  # a collection was still running when the app quit
+            return False
         if self._ready:
             return True
         try:

@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -94,3 +95,13 @@ def test_history_filters(server):
 def test_cost_per_day(server):
     by_day = json.loads(server("/api/analytics")[1])["by_day"]
     assert len(by_day) == 30 and by_day[0]["date"] < by_day[-1]["date"]
+
+
+def test_timeline_reaches_the_present(server):
+    now = int(time.time() * 1000)
+    server.recorder.store.conn.executemany(
+        "INSERT INTO samples (ts_ms, session_key, cpu_pct, mem_mb) VALUES (?, 'x', 0, 0)",
+        [(now - m * 60_000,) for m in range(300)],
+    )
+    timeline = json.loads(server("/api/analytics")[1])["timeline"]
+    assert len(timeline) >= 300 and now - timeline[-1]["ts_ms"] < 120_000

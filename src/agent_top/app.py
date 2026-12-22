@@ -104,7 +104,7 @@ def _format_quota_panel(sessions: list[AgentSession], quotas: dict[str, dict]) -
             if f"{w}_rem" in info:
                 segs.append(f"{w} {_quota_bar_str(int(info[f'{w}_rem']))}{_fmt_reset(info.get(f'{w}_reset'))}")
         if segs:
-            row1.append(f"[{TOOL_COLORS['codex']}]Codex[{acct}][/] " + " ".join(segs))
+            row1.append(f"[{TOOL_COLORS['codex']}]Codex{escape(f'[{acct}]')}[/] " + " ".join(segs))
 
     lines.append("  |  ".join(row1))
 
