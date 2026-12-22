@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import sqlite3
 import time
 from pathlib import Path
 
@@ -112,6 +113,8 @@ def main() -> None:
         store = HistoryStore(args.db) if args.db else HistoryStore()
         try:
             store.record_snapshot(sessions, sample_metrics=True)
+        except sqlite3.OperationalError:
+            pass
         finally:
             store.close()
 

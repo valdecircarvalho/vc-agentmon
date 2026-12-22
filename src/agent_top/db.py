@@ -219,14 +219,17 @@ class HistoryStore:
             return []
 
     def get_summary_stats(self) -> dict[str, int | float]:
-        row = self.conn.execute(
-            """
-            SELECT
-                COUNT(*) AS total_sessions,
-                SUM(CASE WHEN ended_at_ms = 0 THEN 1 ELSE 0 END) AS active_sessions,
-                COALESCE(SUM(tokens_total), 0) AS total_tokens,
-                COALESCE(SUM(cost_usd), 0.0) AS total_cost
-            FROM sessions
-            """
-        ).fetchone()
-        return dict(row) if row else {}
+        try:
+            row = self.conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_sessions,
+                    SUM(CASE WHEN ended_at_ms = 0 THEN 1 ELSE 0 END) AS active_sessions,
+                    COALESCE(SUM(tokens_total), 0) AS total_tokens,
+                    COALESCE(SUM(cost_usd), 0.0) AS total_cost
+                FROM sessions
+                """
+            ).fetchone()
+            return dict(row) if row else {}
+        except sqlite3.OperationalError:
+            return {}

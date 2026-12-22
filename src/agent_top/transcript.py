@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import sqlite3
 from pathlib import Path
 
 from agent_top.collectors.agy import AGY_DB, AGY_HISTORY
@@ -87,6 +88,8 @@ def read_recent_turns(session: AgentSession, limit: int = 12) -> list[tuple[str,
                 row = conn.execute("SELECT rollout_path FROM threads WHERE id = ?", (session.session_id,)).fetchone()
                 if row:
                     rpath_str = str(row["rollout_path"] or "")
+            except sqlite3.Error:
+                pass
             finally:
                 conn.close()
         if rpath_str:
@@ -150,6 +153,8 @@ def read_recent_turns(session: AgentSession, limit: int = 12) -> list[tuple[str,
                             pass
                 if turns:
                     return turns[-limit:]
+            except sqlite3.Error:
+                pass
             finally:
                 conn.close()
 
@@ -165,6 +170,8 @@ def read_recent_turns(session: AgentSession, limit: int = 12) -> list[tuple[str,
                 if row:
                     turns.append(("TITLE", str(row["title"] or "-")))
                     turns.append(("STATUS", f"{row['status']} ({row['step_count']} steps)"))
+            except sqlite3.Error:
+                pass
             finally:
                 conn.close()
         if AGY_HISTORY.exists():
